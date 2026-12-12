@@ -1,0 +1,103 @@
+name: build-and-package
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      run_games:
+        description: "Run a full batch of games after building"
+        type: boolean
+        default: false
+      games:
+        description: "Number of games"
+        default: "20000"
+      minutes:
+        description: "Max minutes for the batch"
+        default: "25"
+
+permissions:
+  contents: write
+
+env:
+  SF_REF: master
+  LC0_REF: release/0.32
+  ENGINE_CACHE_VERSION: v1   # bump to force a rebuild of Stockfish/Lc0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Organize folders and unzip archives
+        run: bash scripts/organize.sh
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build Kotlin app
+        run: gradle installDist --no-daemon
+
+      - name: Restore engine cache
+        id: engine-cache
+        uses: actions/cache@v4
+        with:
+          path: engines-build
+          key: engines-${{ runner.os }}-${{ env.SF_REF }}-${{ env.LC0_REF }}-${{ env.ENGINE_CACHE_VERSION }}
+
+      - name: Build Stockfish and Lc0
+        if: steps.engine-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-engines.sh
+
+      - name: Assemble bundle
+        run: |
+          B=dist/opening-lab
+          mkdir -p "$B/engines" "$B/openings"
+          cp -r build/install/opening-lab/. "$B/"
+          cp -r engines-build/stockfish engines-build/lc0 "$B/engines/"
+          cp -r engines/maia engines/wasm "$B/engines/"
+          cp openings/openings.txt "$B/openings/"
+          printf '#!/usr/bin/env bash\ncd "$(dirname "$0")"\nexec ./bin/opening-lab "$@"\n' > "$B/run.sh"
+          chmod +x "$B/run.sh" "$B/bin/opening-lab" "$B/engines/stockfish/stockfish" "$B/engines/lc0/lc0"
+          tar -czf opening-lab-linux-x64.tar.gz -C dist opening-lab
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: opening-lab-linux-x64
+          path: opening-lab-linux-x64.tar.gz
+
+      - name: Smoke test (20 games)
+        working-directory: dist/opening-lab
+        run: ./run.sh --games 20 --seconds 120
+
+      - name: Full batch (manual runs only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_games }}
+        working-directory: dist/opening-lab
+        env:
+          GAMES: ${{ inputs.games }}
+          MINUTES: ${{ inputs.minutes }}
+        run: ./run.sh --games "$GAMES" --seconds $(( MINUTES * 60 )) --out results.csv | tee results.txt
+
+      - name: Upload results
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_games }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: opening-results
+          path: |
+            dist/opening-lab/results.csv
+            dist/opening-lab/results.txt
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: opening-lab-linux-x64.tar.gz
