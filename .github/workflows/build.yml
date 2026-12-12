@@ -131,7 +131,7 @@ jobs:
                   val pb = ProcessBuilder(command)
                   pb.environment()["OPENBLAS_NUM_THREADS"] = "1"
                   pb.environment().putAll(env)
-                  pb.redirectError(ProcessBuilder.Redirect.DISCARD)
+                  pb.redirectError(File("/dev/null"))
                   pb.directory(File(command[0]).absoluteFile.parentFile)
                   proc = pb.start()
                   out = BufferedWriter(OutputStreamWriter(proc.outputStream), 1 shl 14)
