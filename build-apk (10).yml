@@ -1,0 +1,1915 @@
+name: build-apk
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SF_REF: master
+  LC0_REF: release/0.32
+  NATIVE_CACHE_VERSION: v1   # bump to force rebuilding the Android engines
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          set -euo pipefail
+          mkdir -p scripts app/src/main/java/com/openinglab app/src/main/assets app/src/main/jniLibs/arm64-v8a incoming
+          cat > settings.gradle.kts <<'EOF_0'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven("https://jitpack.io")
+              }
+          }
+          rootProject.name = "opening-lab"
+          include(":app")
+          EOF_0
+          cat > build.gradle.kts <<'EOF_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF_1
+          cat > gradle.properties <<'EOF_2'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          EOF_2
+          cat > app/build.gradle.kts <<'EOF_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.openinglab"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.openinglab"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+                  ndk { abiFilters += "arm64-v8a" }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+
+              // Engines are shipped as lib*.so files and executed from the native lib folder,
+              // so they must be extracted on install.
+              packaging { jniLibs { useLegacyPackaging = true } }
+          }
+
+          dependencies {
+              implementation("com.github.bhlangonijr:chesslib:1.3.4")
+          }
+          EOF_3
+          cat > app/src/main/AndroidManifest.xml <<'EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="false"
+                  android:label="Opening Lab"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_4
+          cat > app/src/main/java/com/openinglab/UciEngine.kt <<'EOF_5'
+          package com.openinglab
+
+          import java.io.BufferedReader
+          import java.io.BufferedWriter
+          import java.io.File
+          import java.io.InputStreamReader
+          import java.io.OutputStreamWriter
+
+          class Candidate(val move: String, val cp: Int)
+          class SearchResult(val best: String, val candidates: List<Candidate>)
+
+          /** One long-lived UCI engine process. Never restarted between games (the main speed win). */
+          class UciEngine(
+              private val command: List<String>,
+              private val name: String,
+              env: Map<String, String> = emptyMap(),
+          ) : AutoCloseable {
+              private val proc: Process
+              private val out: BufferedWriter
+              private val inp: BufferedReader
+              private var multiPv = 1
+
+              init {
+                  val pb = ProcessBuilder(command)
+                  pb.environment()["OPENBLAS_NUM_THREADS"] = "1"
+                  pb.environment().putAll(env)
+                  pb.redirectError(File("/dev/null"))  // Redirect.DISCARD is Java 9+, missing from Android's API
+                  pb.directory(File(command[0]).absoluteFile.parentFile)
+                  proc = pb.start()
+                  out = BufferedWriter(OutputStreamWriter(proc.outputStream), 1 shl 14)
+                  inp = BufferedReader(InputStreamReader(proc.inputStream), 1 shl 16)
+              }
+
+              fun send(vararg lines: String) {
+                  for (l in lines) {
+                      out.write(l)
+                      out.write("\n")
+                  }
+                  out.flush()
+              }
+
+              private fun readLine(): String =
+                  inp.readLine() ?: throw IllegalStateException("$name exited unexpectedly: ${command.joinToString(" ")}")
+
+              private fun waitFor(prefix: String) {
+                  while (!readLine().startsWith(prefix)) { /* skip */ }
+              }
+
+              fun start(options: Map<String, String> = emptyMap()) {
+                  send("uci")
+                  waitFor("uciok")
+                  for ((k, v) in options) send("setoption name $k value $v")
+                  send("isready")
+                  waitFor("readyok")
+              }
+
+              fun newGame() = send("ucinewgame")
+
+              fun setMultiPv(n: Int) {
+                  if (n != multiPv) {
+                      send("setoption name MultiPV value $n")
+                      multiPv = n
+                  }
+              }
+
+              /** position + go in a single write/flush. */
+              fun search(positionCmd: String, goCmd: String): SearchResult {
+                  send(positionCmd, goCmd)
+                  val moves = arrayOfNulls<String>(8)
+                  val scores = IntArray(8)
+                  while (true) {
+                      val line = readLine()
+                      if (line.startsWith("bestmove")) {
+                          val best = line.split(' ').getOrElse(1) { "(none)" }
+                          val cands = ArrayList<Candidate>(4)
+                          for (i in 0 until 8) {
+                              val m = moves[i]
+                              if (m != null) cands.add(Candidate(m, scores[i]))
+                          }
+                          return SearchResult(best, cands)
+                      }
+                      if (line.startsWith("info") && line.contains(" pv ")) {
+                          val t = line.split(' ')
+                          var mpv = 1
+                          var score: Int? = null
+                          var move: String? = null
+                          var i = 1
+                          while (i < t.size) {
+                              when (t[i]) {
+                                  "multipv" -> { mpv = t[i + 1].toInt(); i += 2 }
+                                  "score" -> {
+                                      val v = t[i + 2].toInt()
+                                      score = if (t[i + 1] == "cp") v else if (v > 0) 10000 - v else -10000 - v
+                                      i += 3
+                                  }
+                                  "pv" -> { move = t.getOrNull(i + 1); i = t.size }
+                                  else -> i++
+                              }
+                          }
+                          if (score != null && move != null && mpv in 1..8) {
+                              moves[mpv - 1] = move
+                              scores[mpv - 1] = score
+                          }
+                      }
+                  }
+              }
+
+              override fun close() {
+                  try { send("quit") } catch (_: Exception) { }
+                  proc.destroy()
+              }
+          }
+          EOF_5
+          cat > app/src/main/java/com/openinglab/Core.kt <<'EOF_6'
+          package com.openinglab
+
+          import com.github.bhlangonijr.chesslib.Board
+          import com.github.bhlangonijr.chesslib.Side
+          import com.github.bhlangonijr.chesslib.move.Move
+          import java.util.Random
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicInteger
+          import java.util.concurrent.atomic.AtomicLong
+          import kotlin.math.exp
+          import kotlin.math.max
+          import kotlin.math.min
+
+          const val MAX_GAMES_KEPT = 20000
+
+          class Settings(
+              val games: Int = 2000,
+              val seconds: Int = 120,
+              val workers: Int = 2,
+              val sfNodes: Int = 1000,
+              val exploreMoves: Int = 6,
+              val multiPv: Int = 3,
+              val temp: Double = 40.0,
+              val maxLoss: Int = 60,
+              val maxPlies: Int = 200,
+              val adjCp: Int = 600,
+              val adjMoves: Int = 3,
+              val cachePlies: Int = 30,
+          )
+
+          class Opening(val name: String, val sfWhite: Boolean, val moves: List<String>)
+
+          /** The "intermediate" side: Maia through Lc0, or a weakened Stockfish if Lc0 isn't available. */
+          class Opponent(
+              val command: List<String>,
+              val options: Map<String, String>,
+              val go: String,
+              val label: String,
+              val name: String,
+              val cacheable: Boolean,
+          )
+
+          enum class Outcome { SF_WIN, DRAW, OPP_WIN }
+
+          fun resultString(o: Outcome, sfWhite: Boolean): String = when (o) {
+              Outcome.DRAW -> "1/2-1/2"
+              Outcome.SF_WIN -> if (sfWhite) "1-0" else "0-1"
+              Outcome.OPP_WIN -> if (sfWhite) "0-1" else "1-0"
+          }
+
+          class Stat {
+              val sfWin = AtomicInteger()
+              val draw = AtomicInteger()
+              val oppWin = AtomicInteger()
+              val plies = AtomicLong()
+              fun games() = sfWin.get() + draw.get() + oppWin.get()
+              fun score(): Double = if (games() == 0) 0.0 else (sfWin.get() + 0.5 * draw.get()) / games()
+          }
+
+          class GameResult(val outcome: Outcome, val moves: List<String>, val termination: String)
+
+          class GameRecord(
+              val round: Int,
+              val opening: Opening,
+              val moves: List<String>,
+              val outcome: Outcome,
+              val termination: String,
+          ) {
+              val result: String get() = resultString(outcome, opening.sfWhite)
+          }
+
+          /** One distinct opening line (the start line plus the explored moves) and how it scored. */
+          class LineStat(val opening: Opening, val moves: List<String>) {
+              val sfWin = AtomicInteger()
+              val draw = AtomicInteger()
+              val oppWin = AtomicInteger()
+              @Volatile var sample: GameRecord? = null
+              @Volatile var sanText: String? = null
+
+              fun games() = sfWin.get() + draw.get() + oppWin.get()
+              fun score(): Double = if (games() == 0) 0.0 else (sfWin.get() + 0.5 * draw.get()) / games()
+
+              /** Score pulled towards 50% for small samples, so one lucky game does not top the ranking. */
+              fun smoothed(): Double = (sfWin.get() + 0.5 * draw.get() + 1.0) / (games() + 2.0)
+          }
+
+          class Results(
+              val report: String,
+              val csv: String,
+              val games: List<GameRecord>,
+              val lines: List<LineStat>,
+              val oppName: String,
+          )
+
+          fun parseOpenings(text: String): List<Opening> {
+              val list = text.lines()
+                  .map { it.trim() }
+                  .filter { it.isNotEmpty() && !it.startsWith("#") }
+                  .map { line ->
+                      val p = line.split("|").map { it.trim() }
+                      require(p.size == 3) { "Bad line (need: name | white/black | moves): $line" }
+                      Opening(p[0], p[1].lowercase() == "white", p[2].split(Regex("\\s+")).filter { it.isNotEmpty() })
+                  }
+              require(list.isNotEmpty()) { "No openings given" }
+              return list
+          }
+
+          class Runner(
+              private val s: Settings,
+              private val env: Map<String, String>,
+              private val sfBin: String,
+              private val opp: Opponent,
+              private val openings: List<Opening>,
+              private val stop: AtomicBoolean,
+          ) {
+              private val stats = openings.map { Stat() }
+              private val done = AtomicInteger()
+              private val next = AtomicInteger()
+              @Volatile private var failure: String? = null
+              private val deadline = if (s.seconds > 0) System.nanoTime() + s.seconds * 1_000_000_000L else Long.MAX_VALUE
+
+              // The opponent at 1 node is deterministic, so identical move lists get identical replies.
+              private val cache = ConcurrentHashMap<String, String>()
+
+              private val games = ArrayList<GameRecord>()
+              private val lines = ConcurrentHashMap<String, LineStat>()
+
+              fun run(progress: (String) -> Unit): Results {
+                  val t0 = System.nanoTime()
+                  val threads = (1..s.workers).map { id -> Thread({ worker() }, "worker-$id").also { it.start() } }
+                  var last = 0L
+                  while (threads.any { it.isAlive }) {
+                      Thread.sleep(500)
+                      val now = System.nanoTime()
+                      if (now - last >= 2_000_000_000L) {
+                          last = now
+                          val d = done.get()
+                          progress("%d / %d games   %.1f games/s   %d lines".format(
+                              d, s.games, d / max((now - t0) / 1e9, 0.001), lines.size))
+                      }
+                  }
+                  val report = report((System.nanoTime() - t0) / 1e9)
+                  val kept = synchronized(games) { ArrayList(games) }
+                  return Results(report, csv(), kept, ArrayList(lines.values), opp.name)
+              }
+
+              private fun worker() {
+                  val rng = Random()
+                  try {
+                      UciEngine(listOf(sfBin), "stockfish", env).use { sf ->
+                          UciEngine(opp.command, "opponent", env).use { oe ->
+                              sf.start(mapOf("Threads" to "1", "Hash" to "16"))
+                              oe.start(opp.options)
+                              while (!stop.get() && System.nanoTime() < deadline) {
+                                  val idx = next.getAndIncrement()
+                                  if (idx >= s.games) break
+                                  val slot = idx % openings.size
+                                  val res = playGame(sf, oe, openings[slot], rng)
+                                  record(idx, slot, res)
+                                  done.incrementAndGet()
+                              }
+                          }
+                      }
+                  } catch (e: Exception) {
+                      failure = e.toString()
+                  }
+              }
+
+              private fun record(idx: Int, slot: Int, res: GameResult) {
+                  val op = openings[slot]
+                  val st = stats[slot]
+                  when (res.outcome) {
+                      Outcome.SF_WIN -> st.sfWin.incrementAndGet()
+                      Outcome.DRAW -> st.draw.incrementAndGet()
+                      Outcome.OPP_WIN -> st.oppWin.incrementAndGet()
+                  }
+                  st.plies.addAndGet(res.moves.size.toLong())
+
+                  val rec = GameRecord(idx + 1, op, res.moves, res.outcome, res.termination)
+                  synchronized(games) { if (games.size < MAX_GAMES_KEPT) games.add(rec) }
+
+                  // the "line" is the start line plus the explored moves; games sharing it are grouped together
+                  val lineLen = min(res.moves.size, op.moves.size + 2 * s.exploreMoves)
+                  val lineMoves = ArrayList(res.moves.subList(0, lineLen))
+                  val key = (if (op.sfWhite) "w " else "b ") + lineMoves.joinToString(" ")
+                  val ls = lines.computeIfAbsent(key) { LineStat(op, lineMoves) }
+                  when (res.outcome) {
+                      Outcome.SF_WIN -> ls.sfWin.incrementAndGet()
+                      Outcome.DRAW -> ls.draw.incrementAndGet()
+                      Outcome.OPP_WIN -> ls.oppWin.incrementAndGet()
+                  }
+                  if (ls.sample == null) ls.sample = rec
+              }
+
+              private fun playGame(sf: UciEngine, oe: UciEngine, op: Opening, rng: Random): GameResult {
+                  val board = Board()
+                  val sb = StringBuilder(512)
+                  val moves = ArrayList<String>(128)
+
+                  fun apply(m: String) {
+                      board.doMove(Move(m, board.sideToMove), false)
+                      if (sb.isNotEmpty()) sb.append(' ')
+                      sb.append(m)
+                      moves.add(m)
+                  }
+
+                  fun position(): String = if (sb.isEmpty()) "position startpos" else "position startpos moves $sb"
+
+                  for (m in op.moves) apply(m)
+                  sf.newGame()
+                  oe.newGame()
+
+                  var winStreak = 0
+                  var loseStreak = 0
+                  var sfMoves = 0
+
+                  while (moves.size < s.maxPlies) {
+                      val sfTurn = (board.sideToMove == Side.WHITE) == op.sfWhite
+                      val mv: String
+
+                      if (sfTurn) {
+                          val explore = sfMoves < s.exploreMoves
+                          sf.setMultiPv(if (explore) s.multiPv else 1)
+                          val r = sf.search(position(), "go nodes ${s.sfNodes}")
+                          if (r.best == "(none)" || r.best == "0000") return GameResult(Outcome.DRAW, moves, "no legal move")
+
+                          // adjudicate early: biggest time saver per game
+                          val eval = r.candidates.firstOrNull()?.cp
+                          if (eval != null) {
+                              if (eval >= s.adjCp) { winStreak++; loseStreak = 0 }
+                              else if (eval <= -s.adjCp) { loseStreak++; winStreak = 0 }
+                              else { winStreak = 0; loseStreak = 0 }
+                              if (winStreak >= s.adjMoves) return GameResult(Outcome.SF_WIN, moves, "adjudicated")
+                              if (loseStreak >= s.adjMoves) return GameResult(Outcome.OPP_WIN, moves, "adjudicated")
+                          }
+                          mv = if (explore && r.candidates.size > 1) pick(r.candidates, rng) else r.best
+                          sfMoves++
+                      } else {
+                          val key = if (opp.cacheable && moves.size <= s.cachePlies) sb.toString() else null
+                          val cached = if (key != null) cache[key] else null
+                          if (cached != null) {
+                              mv = cached
+                          } else {
+                              mv = oe.search(position(), opp.go).best
+                              if (key != null && cache.size < 1_000_000) cache[key] = mv
+                          }
+                      }
+
+                      apply(mv)
+                      if (board.isMated()) return GameResult(if (sfTurn) Outcome.SF_WIN else Outcome.OPP_WIN, moves, "checkmate")
+                      if (board.isDraw()) return GameResult(Outcome.DRAW, moves, "draw")
+                  }
+                  return GameResult(Outcome.DRAW, moves, "move limit")
+              }
+
+              /** Softmax over near-best candidates: varied, but never a blunder. */
+              private fun pick(c: List<Candidate>, rng: Random): String {
+                  val best = c.maxOf { it.cp }
+                  val pool = c.filter { it.cp >= best - s.maxLoss }
+                  val w = pool.map { exp((it.cp - best) / s.temp) }
+                  var r = rng.nextDouble() * w.sum()
+                  for (i in pool.indices) {
+                      r -= w[i]
+                      if (r <= 0.0) return pool[i].move
+                  }
+                  return pool[0].move
+              }
+
+              private fun report(elapsed: Double): String {
+                  val d = done.get()
+                  val sb = StringBuilder()
+                  sb.append("Opponent: ${opp.label}\n")
+                  sb.append("%d games in %.1fs (%.1f games/s)\n".format(d, elapsed, d / max(elapsed, 0.001)))
+                  sb.append("${lines.size} distinct opening lines (see the Openings tab)\n")
+                  failure?.let { sb.append("Worker error: $it\n") }
+                  sb.append("\n%-22s %6s %5s %5s %5s %7s\n".format("Opening", "games", "SF", "draw", "Opp", "SFscore"))
+                  for (i in openings.indices.sortedByDescending { stats[it].score() }) {
+                      val st = stats[i]
+                      sb.append("%-22s %6d %5d %5d %5d %6.1f%%\n".format(
+                          openings[i].name.take(22), st.games(), st.sfWin.get(), st.draw.get(), st.oppWin.get(), st.score() * 100))
+                  }
+                  return sb.toString()
+              }
+
+              private fun csv(): String {
+                  val sb = StringBuilder("opening,stockfish_color,games,sf_wins,draws,opp_wins,sf_score,avg_plies\n")
+                  for (i in openings.indices) {
+                      val st = stats[i]
+                      val g = st.games()
+                      val avg = if (g == 0) 0.0 else st.plies.get().toDouble() / g
+                      sb.append("\"${openings[i].name}\",${if (openings[i].sfWhite) "white" else "black"},$g,")
+                      sb.append("${st.sfWin.get()},${st.draw.get()},${st.oppWin.get()},${"%.4f".format(st.score())},${"%.1f".format(avg)}\n")
+                  }
+                  return sb.toString()
+              }
+          }
+          EOF_6
+          cat > app/src/main/java/com/openinglab/MainActivity.kt <<'EOF_7'
+          package com.openinglab
+
+          import android.app.Activity
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.text.InputType
+          import android.text.Spanned
+          import android.text.SpannableStringBuilder
+          import android.text.TextPaint
+          import android.text.method.LinkMovementMethod
+          import android.text.style.BackgroundColorSpan
+          import android.text.style.ClickableSpan
+          import android.text.style.ForegroundColorSpan
+          import android.text.style.RelativeSizeSpan
+          import android.text.style.StyleSpan
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.BaseAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          const val DEFAULT_OPENINGS = """# name | color Stockfish plays | UCI moves
+          Queen's Gambit (base) | white | d2d4 d7d5 c2c4
+          QGA - accepted | white | d2d4 d7d5 c2c4 d5c4
+          QGD - declined | white | d2d4 d7d5 c2c4 e7e6
+          Slav - declined | white | d2d4 d7d5 c2c4 c7c6
+          Albin counter gambit | white | d2d4 d7d5 c2c4 e7e5"""
+
+          private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+          private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+          class MainActivity : Activity() {
+              private val stopFlag = AtomicBoolean(false)
+              @Volatile private var running = false
+              private val ui = Handler(Looper.getMainLooper())
+              private lateinit var prefs: SharedPreferences
+
+              private var results: Results? = null
+
+              // tabs
+              private val pages = ArrayList<View>()
+              private val tabs = ArrayList<Button>()
+
+              // run page
+              private val fields = LinkedHashMap<String, EditText>()
+              private lateinit var openingsBox: EditText
+              private lateinit var runButton: Button
+              private lateinit var output: TextView
+              private lateinit var saveGamesButton: Button
+              private lateinit var saveLinesButton: Button
+              private lateinit var saveCsvButton: Button
+
+              // openings (lines) page
+              private lateinit var linesSummary: TextView
+              private lateinit var linesList: ListView
+              private val linesAdapter = LineAdapter()
+              private var shownLines: List<LineStat> = emptyList()
+              private var sortMode = 0
+
+              // board page
+              private lateinit var boardView: BoardView
+              private lateinit var boardTitle: TextView
+              private lateinit var boardStatus: TextView
+              private lateinit var moveText: TextView
+              private lateinit var playButton: Button
+              private var rep: Replay = replay(emptyList())
+              private var ply = 0
+              private var lineLen = 0
+              private var viewResult = "*"
+              private var viewPgn = ""
+              private var viewFile = "opening-lab.pgn"
+              private var playing = false
+              private val tick = object : Runnable {
+                  override fun run() {
+                      if (!playing) return
+                      if (ply < rep.moves.size) {
+                          goTo(ply + 1)
+                          ui.postDelayed(this, 700)
+                      } else {
+                          setPlaying(false)
+                      }
+                  }
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  prefs = getSharedPreferences("lab", Context.MODE_PRIVATE)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(0, dp(24), 0, 0)
+
+                  val tabBar = LinearLayout(this)
+                  tabBar.orientation = LinearLayout.HORIZONTAL
+                  val names = listOf("Run", "Openings", "Board")
+                  for ((i, n) in names.withIndex()) {
+                      val b = Button(this, null, android.R.attr.borderlessButtonStyle)
+                      b.text = n
+                      b.isAllCaps = false
+                      b.setOnClickListener { selectTab(i) }
+                      tabs.add(b)
+                      tabBar.addView(b, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  }
+                  root.addView(tabBar, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  val content = FrameLayout(this)
+                  pages.add(buildRunPage())
+                  pages.add(buildLinesPage())
+                  pages.add(buildBoardPage())
+                  for (p in pages) content.addView(p, FrameLayout.LayoutParams(MATCH, MATCH))
+                  root.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+                  setContentView(root)
+                  showEmptyBoard()
+                  selectTab(0)
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  playing = false
+                  ui.removeCallbacksAndMessages(null)
+                  stopFlag.set(true)
+              }
+
+              private fun selectTab(i: Int) {
+                  for ((k, p) in pages.withIndex()) p.visibility = if (k == i) View.VISIBLE else View.GONE
+                  for ((k, t) in tabs.withIndex()) {
+                      t.alpha = if (k == i) 1f else 0.5f
+                      t.setTypeface(null, if (k == i) Typeface.BOLD else Typeface.NORMAL)
+                  }
+                  if (i != 2) setPlaying(false)
+              }
+
+              private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+              private fun smallButton(text: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.isAllCaps = false
+                  b.textSize = 13f
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun buttonRow(vararg views: View): LinearLayout {
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.HORIZONTAL
+                  for (v in views) r.addView(v, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  return r
+              }
+
+              // ------------------------------------------------------------------ Run page
+
+              private fun addField(parent: LinearLayout, key: String, label: String, def: String) {
+                  val t = TextView(this)
+                  t.text = label
+                  parent.addView(t)
+                  val e = EditText(this)
+                  e.setText(prefs.getString(key, def))
+                  e.inputType = InputType.TYPE_CLASS_NUMBER
+                  e.setSingleLine()
+                  fields[key] = e
+                  parent.addView(e)
+              }
+
+              private fun intOf(key: String, def: Int): Int = fields[key]?.text?.toString()?.trim()?.toIntOrNull() ?: def
+
+              private fun buildRunPage(): View {
+                  val pad = dp(16)
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(pad, pad / 2, pad, pad)
+
+                  val head = TextView(this)
+                  head.text = "Openings (name | white/black | UCI moves)"
+                  col.addView(head)
+
+                  openingsBox = EditText(this)
+                  openingsBox.setText(prefs.getString("openings", DEFAULT_OPENINGS))
+                  openingsBox.minLines = 6
+                  openingsBox.gravity = Gravity.TOP or Gravity.START
+                  openingsBox.typeface = Typeface.MONOSPACE
+                  openingsBox.textSize = 12f
+                  openingsBox.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                      InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                  col.addView(openingsBox)
+
+                  addField(col, "games", "Games", "2000")
+                  addField(col, "seconds", "Time limit (seconds, 0 = none)", "120")
+                  addField(col, "workers", "Parallel workers", minOf(4, Runtime.getRuntime().availableProcessors()).toString())
+                  addField(col, "nodes", "Stockfish nodes per move", "1000")
+                  addField(col, "explore", "Explored Stockfish moves per game (more = more distinct lines)", "6")
+                  addField(col, "multipv", "Candidate moves considered (MultiPV, 1-8)", "3")
+                  addField(col, "temp", "Variety temperature (cp, higher = more varied)", "40")
+                  addField(col, "maxloss", "Max loss vs best move (cp)", "60")
+
+                  runButton = Button(this)
+                  runButton.text = "Run"
+                  runButton.setOnClickListener { onRunClicked() }
+                  col.addView(runButton)
+
+                  saveGamesButton = smallButton("Save all games PGN") {
+                      val r = results
+                      if (r != null) exportAsync("opening-lab-games-${stamp()}.pgn", "application/x-chess-pgn") { Export.gamesPgn(r) }
+                  }
+                  saveLinesButton = smallButton("Save openings PGN") {
+                      val r = results
+                      if (r != null) exportAsync("opening-lab-openings-${stamp()}.pgn", "application/x-chess-pgn") { Export.linesPgn(r) }
+                  }
+                  saveCsvButton = smallButton("Save CSV") {
+                      val r = results
+                      if (r != null) exportAsync("opening-lab-results-${stamp()}.csv", "text/csv") { r.csv }
+                  }
+                  saveGamesButton.isEnabled = false
+                  saveLinesButton.isEnabled = false
+                  saveCsvButton.isEnabled = false
+                  col.addView(buttonRow(saveGamesButton, saveLinesButton, saveCsvButton))
+
+                  output = TextView(this)
+                  output.typeface = Typeface.MONOSPACE
+                  output.textSize = 11f
+                  output.setTextIsSelectable(true)
+                  col.addView(output)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(col)
+                  return scroll
+              }
+
+              private fun onRunClicked() {
+                  if (running) {
+                      stopFlag.set(true)
+                      return
+                  }
+                  val openings = try {
+                      parseOpenings(openingsBox.text.toString())
+                  } catch (e: Exception) {
+                      output.text = "Openings error: ${e.message}"
+                      return
+                  }
+                  val settings = Settings(
+                      games = intOf("games", 2000).coerceAtLeast(1),
+                      seconds = intOf("seconds", 120).coerceAtLeast(0),
+                      workers = intOf("workers", 2).coerceIn(1, 16),
+                      sfNodes = intOf("nodes", 1000).coerceAtLeast(1),
+                      exploreMoves = intOf("explore", 6).coerceIn(0, 30),
+                      multiPv = intOf("multipv", 3).coerceIn(1, 8),
+                      temp = intOf("temp", 40).coerceAtLeast(1).toDouble(),
+                      maxLoss = intOf("maxloss", 60).coerceAtLeast(0),
+                  )
+                  val editor = prefs.edit()
+                  editor.putString("openings", openingsBox.text.toString())
+                  for ((k, e) in fields) editor.putString(k, e.text.toString())
+                  editor.apply()
+
+                  running = true
+                  stopFlag.set(false)
+                  runButton.text = "Stop"
+                  output.text = "Starting..."
+                  Thread {
+                      var res: Results? = null
+                      var err: String? = null
+                      try {
+                          res = runBatch(settings, openings) { msg -> runOnUiThread { output.text = msg } }
+                      } catch (e: Throwable) {
+                          err = "Error: $e"
+                      }
+                      val r = res
+                      val e = err
+                      runOnUiThread { finishRun(r, e) }
+                  }.start()
+              }
+
+              private fun finishRun(r: Results?, err: String?) {
+                  running = false
+                  runButton.text = "Run"
+                  if (r == null) {
+                      output.text = err ?: "Error"
+                      return
+                  }
+                  results = r
+                  output.text = r.report
+                  saveGamesButton.isEnabled = true
+                  saveLinesButton.isEnabled = true
+                  saveCsvButton.isEnabled = true
+                  refreshLines()
+              }
+
+              /** Copies the Maia weights next to the app and returns the file, or null plus the reason. */
+              private fun prepareWeights(libDir: File): Pair<File?, String> {
+                  val dest = File(filesDir, "maia.pb.gz")
+                  val why = StringBuilder()
+                  try {
+                      dest.delete()
+                      assets.open("maia.bin").use { input -> dest.outputStream().use { input.copyTo(it) } }
+                      if (dest.length() > 0L) return Pair(dest, "")
+                  } catch (e: Exception) {
+                      why.append("asset maia.bin: ").append(e.toString()).append(" (assets: ")
+                          .append(assets.list("")?.toList()).append("); ")
+                  }
+                  val packed = File(libDir, "libmaia.so")
+                  if (packed.exists() && packed.length() > 0L) return Pair(packed, "")
+                  why.append("no libmaia.so in ").append(libDir.path)
+                  return Pair(null, why.toString())
+              }
+
+              private fun runBatch(settings: Settings, openings: List<Opening>, progress: (String) -> Unit): Results {
+                  val libDir = File(applicationInfo.nativeLibraryDir)
+                  val sf = File(libDir, "libstockfish.so")
+                  if (!sf.exists()) {
+                      throw IllegalStateException("Stockfish binary missing. Files in ${libDir.path}: ${libDir.list()?.toList()}")
+                  }
+                  val env = mapOf("LD_LIBRARY_PATH" to libDir.absolutePath)
+                  val lc0 = File(libDir, "liblc0.so")
+
+                  var weights: File? = null
+                  var weightsError = ""
+                  if (lc0.exists()) {
+                      val p = prepareWeights(libDir)
+                      weights = p.first
+                      weightsError = p.second
+                  }
+
+                  val opp: Opponent
+                  if (lc0.exists() && weights != null) {
+                      opp = Opponent(
+                          command = listOf(lc0.absolutePath, "--weights=${weights.absolutePath}", "--threads=1"),
+                          options = emptyMap(),
+                          go = "go nodes 1",
+                          label = "Maia 1100 (via Lc0)",
+                          name = "Maia 1100",
+                          cacheable = true,
+                      )
+                  } else {
+                      val reason = if (lc0.exists()) "Maia weights could not be loaded: $weightsError" else "Lc0 was not built into this APK"
+                      opp = Opponent(
+                          command = listOf(sf.absolutePath),
+                          options = mapOf("Threads" to "1", "Hash" to "16", "UCI_LimitStrength" to "true", "UCI_Elo" to "1350"),
+                          go = "go nodes 300",
+                          label = "Stockfish limited to ~1350 Elo ($reason)",
+                          name = "Stockfish 1350",
+                          cacheable = false,
+                      )
+                  }
+
+                  val runner = Runner(settings, env, sf.absolutePath, opp, openings, stopFlag)
+                  val res = runner.run(progress)
+                  val csvFile = File(getExternalFilesDir(null) ?: filesDir, "results.csv")
+                  csvFile.writeText(res.csv)
+                  return Results(res.report + "\nCSV saved to ${csvFile.absolutePath}", res.csv, res.games, res.lines, res.oppName)
+              }
+
+              // ------------------------------------------------------------------ Saving / sharing
+
+              private fun stamp(): String = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+
+              private fun saveText(name: String, mime: String, text: String): String {
+                  return try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          val values = ContentValues()
+                          values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                          values.put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                          values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                          val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                              ?: throw IllegalStateException("could not create the file")
+                          val out = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("could not open the file")
+                          out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                          "Saved to Downloads/$name"
+                      } else {
+                          val f = File(getExternalFilesDir(null) ?: filesDir, name)
+                          f.writeText(text)
+                          "Saved to ${f.absolutePath}"
+                      }
+                  } catch (e: Exception) {
+                      "Save failed: $e"
+                  }
+              }
+
+              /** Builds the text on a worker thread (PGN needs a full replay of every game), then saves it. */
+              private fun exportAsync(name: String, mime: String, build: () -> String) {
+                  toast("Building $name ...")
+                  Thread {
+                      val msg = try {
+                          val text = build()
+                          if (text.isEmpty()) "Nothing to save yet" else saveText(name, mime, text)
+                      } catch (e: Throwable) {
+                          "Export failed: $e"
+                      }
+                      runOnUiThread { toast(msg) }
+                  }.start()
+              }
+
+              // ------------------------------------------------------------------ Openings page
+
+              private fun buildLinesPage(): View {
+                  val pad = dp(12)
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+
+                  linesSummary = TextView(this)
+                  linesSummary.setPadding(pad, pad / 2, pad, pad / 2)
+                  linesSummary.text = "Run a batch first. Every distinct opening line that came up is listed here."
+                  col.addView(linesSummary)
+
+                  col.addView(buttonRow(
+                      smallButton("Most played") { sortMode = 0; refreshLines() },
+                      smallButton("Best for SF") { sortMode = 1; refreshLines() },
+                      smallButton("Worst for SF") { sortMode = 2; refreshLines() },
+                      smallButton("Save PGN") {
+                          val r = results
+                          if (r != null) exportAsync("opening-lab-openings-${stamp()}.pgn", "application/x-chess-pgn") { Export.linesPgn(r) }
+                      },
+                  ))
+
+                  linesList = ListView(this)
+                  linesList.adapter = linesAdapter
+                  linesList.setOnItemClickListener { _, _, position, _ ->
+                      if (position in shownLines.indices) openLine(shownLines[position])
+                  }
+                  col.addView(linesList, LinearLayout.LayoutParams(MATCH, 0, 1f))
+                  return col
+              }
+
+              private fun refreshLines() {
+                  val r = results ?: return
+                  shownLines = when (sortMode) {
+                      1 -> r.lines.sortedWith(compareByDescending<LineStat> { it.smoothed() }.thenByDescending { it.games() })
+                      2 -> r.lines.sortedWith(compareBy<LineStat> { it.smoothed() }.thenByDescending { it.games() })
+                      else -> r.lines.sortedByDescending { it.games() }
+                  }
+                  val total = r.lines.sumOf { it.games() }
+                  val order = when (sortMode) {
+                      1 -> "best for Stockfish first"
+                      2 -> "worst for Stockfish first"
+                      else -> "most played first"
+                  }
+                  linesSummary.text = "${r.lines.size} distinct lines from $total games, $order. Tap one to open it on the board."
+                  linesAdapter.notifyDataSetChanged()
+                  linesList.setSelection(0)
+              }
+
+              private fun lineText(l: LineStat): CharSequence {
+                  var san = l.sanText
+                  if (san == null) {
+                      san = Pgn.inline(replay(l.moves).san)
+                      l.sanText = san
+                  }
+                  val g = l.games()
+                  val sub = "\n${l.opening.name}  ·  $g game${if (g == 1) "" else "s"}  ·  Stockfish ${Export.percent(l)}" +
+                      "  (+${l.sfWin.get()} =${l.draw.get()} -${l.oppWin.get()})"
+                  val ss = SpannableStringBuilder(san)
+                  ss.setSpan(StyleSpan(Typeface.BOLD), 0, san.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  val start = ss.length
+                  ss.append(sub)
+                  ss.setSpan(ForegroundColorSpan(Color.GRAY), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  ss.setSpan(RelativeSizeSpan(0.85f), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  return ss
+              }
+
+              private inner class LineAdapter : BaseAdapter() {
+                  override fun getCount(): Int = shownLines.size
+                  override fun getItem(position: Int): Any = shownLines[position]
+                  override fun getItemId(position: Int): Long = position.toLong()
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                      val tv: TextView
+                      if (convertView is TextView) {
+                          tv = convertView
+                      } else {
+                          tv = TextView(this@MainActivity)
+                          tv.setPadding(dp(12), dp(10), dp(12), dp(10))
+                          tv.textSize = 14f
+                      }
+                      tv.text = lineText(shownLines[position])
+                      return tv
+                  }
+              }
+
+              private fun openLine(l: LineStat) {
+                  val g = l.sample ?: return
+                  val g2 = l.games()
+                  showGame(g, l.moves.size, "${l.opening.name}  ·  $g2 game${if (g2 == 1) "" else "s"} on this line")
+                  selectTab(2)
+              }
+
+              // ------------------------------------------------------------------ Board page
+
+              private fun buildBoardPage(): View {
+                  val pad = dp(12)
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(pad, pad / 2, pad, pad)
+
+                  boardTitle = TextView(this)
+                  boardTitle.textSize = 14f
+                  boardTitle.setTypeface(null, Typeface.BOLD)
+                  col.addView(boardTitle)
+
+                  boardView = BoardView(this)
+                  val lp = LinearLayout.LayoutParams(MATCH, WRAP)
+                  lp.gravity = Gravity.CENTER_HORIZONTAL
+                  lp.topMargin = dp(6)
+                  lp.bottomMargin = dp(6)
+                  col.addView(boardView, lp)
+
+                  boardStatus = TextView(this)
+                  boardStatus.gravity = Gravity.CENTER_HORIZONTAL
+                  col.addView(boardStatus)
+
+                  col.addView(buttonRow(
+                      smallButton("|<") { goTo(0) },
+                      smallButton("<") { goTo(ply - 1) },
+                      smallButton(">") { goTo(ply + 1) },
+                      smallButton(">|") { goTo(rep.moves.size) },
+                  ))
+                  playButton = smallButton("Play") { setPlaying(!playing) }
+                  col.addView(buttonRow(
+                      smallButton("Flip") { boardView.flip() },
+                      playButton,
+                      smallButton("Copy PGN") { copyPgn() },
+                      smallButton("Share") { sharePgn() },
+                      smallButton("Save") { savePgn() },
+                  ))
+
+                  moveText = TextView(this)
+                  moveText.textSize = 16f
+                  moveText.setPadding(0, dp(8), 0, 0)
+                  moveText.movementMethod = LinkMovementMethod.getInstance()
+                  col.addView(moveText)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(col)
+                  return scroll
+              }
+
+              private fun showEmptyBoard() {
+                  rep = replay(emptyList())
+                  ply = 0
+                  lineLen = 0
+                  viewPgn = ""
+                  boardTitle.text = "Board"
+                  moveText.text = "Open a line from the Openings tab to see it here."
+                  boardView.setPosition(rep.positions[0], null)
+                  boardStatus.text = ""
+              }
+
+              private fun showGame(g: GameRecord, openingLen: Int, title: String) {
+                  setPlaying(false)
+                  rep = replay(g.moves)
+                  lineLen = openingLen
+                  viewResult = g.result
+                  val oppName = results?.oppName ?: "Opponent"
+                  viewPgn = Export.gamePgn(g, oppName)
+                  viewFile = "opening-lab-game-${g.round}-${stamp()}.pgn"
+                  val sfSide = if (g.opening.sfWhite) "White" else "Black"
+                  boardTitle.text = "$title\nStockfish: $sfSide  ·  result ${g.result} (${g.termination})\nBlue moves = the opening line, grey = how that game continued"
+                  goTo(minOf(openingLen, rep.moves.size))
+              }
+
+              private fun goTo(n: Int) {
+                  if (rep.moves.isEmpty() && n != 0) return
+                  ply = n.coerceIn(0, rep.moves.size)
+                  boardView.setPosition(rep.positions[ply], if (ply > 0) rep.moves[ply - 1] else null)
+                  boardStatus.text = if (rep.moves.isEmpty()) "" else "Move $ply / ${rep.moves.size}"
+                  renderMoves()
+              }
+
+              private fun renderMoves() {
+                  if (rep.san.isEmpty()) return
+                  val blue = Color.rgb(0x1F, 0x4E, 0x9C)
+                  val sb = SpannableStringBuilder()
+                  for (i in rep.san.indices) {
+                      if (i % 2 == 0) sb.append("${i / 2 + 1}. ")
+                      val start = sb.length
+                      sb.append(rep.san[i])
+                      val end = sb.length
+                      val target = i + 1
+                      val colour = if (i < lineLen) blue else Color.DKGRAY
+                      sb.setSpan(object : ClickableSpan() {
+                          override fun onClick(widget: View) {
+                              goTo(target)
+                          }
+
+                          override fun updateDrawState(ds: TextPaint) {
+                              ds.color = colour
+                              ds.isUnderlineText = false
+                          }
+                      }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                      if (target == ply) {
+                          sb.setSpan(BackgroundColorSpan(Color.rgb(0xFF, 0xE0, 0x82)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                      }
+                      sb.append(' ')
+                  }
+                  sb.append(viewResult)
+                  moveText.text = sb
+              }
+
+              private fun setPlaying(on: Boolean) {
+                  playing = on
+                  ui.removeCallbacks(tick)
+                  if (::playButton.isInitialized) playButton.text = if (on) "Pause" else "Play"
+                  if (on) {
+                      if (ply >= rep.moves.size) goTo(0)
+                      ui.postDelayed(tick, 700)
+                  }
+              }
+
+              private fun copyPgn() {
+                  if (viewPgn.isEmpty()) {
+                      toast("Nothing to copy yet")
+                      return
+                  }
+                  val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  cm.setPrimaryClip(ClipData.newPlainText("PGN", viewPgn))
+                  toast("PGN copied")
+              }
+
+              private fun sharePgn() {
+                  if (viewPgn.isEmpty()) {
+                      toast("Nothing to share yet")
+                      return
+                  }
+                  val i = Intent(Intent.ACTION_SEND)
+                  i.type = "text/plain"
+                  i.putExtra(Intent.EXTRA_TEXT, viewPgn)
+                  startActivity(Intent.createChooser(i, "Share PGN"))
+              }
+
+              private fun savePgn() {
+                  if (viewPgn.isEmpty()) {
+                      toast("Nothing to save yet")
+                      return
+                  }
+                  toast(saveText(viewFile, "application/x-chess-pgn", viewPgn))
+              }
+          }
+          EOF_7
+          cat > app/src/main/java/com/openinglab/Chess.kt <<'EOF_N1'
+          package com.openinglab
+
+          import kotlin.math.abs
+
+          /** A move on the 0..63 board (a1 = 0, h1 = 7, a8 = 56). promo is 'Q','R','B','N' or ' '. */
+          class Mv(val from: Int, val to: Int, val promo: Char = ' ') {
+              fun uci(): String =
+                  sqName(from) + sqName(to) + (if (promo != ' ') promo.lowercaseChar().toString() else "")
+          }
+
+          fun sqName(i: Int): String = "" + ('a' + i % 8) + ('1' + i / 8)
+
+          fun sqIndex(s: String, at: Int = 0): Int = (s[at] - 'a') + (s[at + 1] - '1') * 8
+
+          private fun isWhitePiece(c: Char) = c in 'A'..'Z'
+
+          private val KNIGHT = arrayOf(
+              intArrayOf(1, 2), intArrayOf(2, 1), intArrayOf(-1, 2), intArrayOf(-2, 1),
+              intArrayOf(1, -2), intArrayOf(2, -1), intArrayOf(-1, -2), intArrayOf(-2, -1),
+          )
+          private val ORTH = arrayOf(intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1))
+          private val DIAG = arrayOf(intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1))
+          private val ALL8 = ORTH + DIAG
+
+          /**
+           * Tiny self-contained chess position: legal move generation, UCI parsing and SAN output.
+           * Used only for display and PGN export, so it does not depend on any chess library.
+           * castle bits: 1 = white O-O, 2 = white O-O-O, 4 = black O-O, 8 = black O-O-O.
+           */
+          class Position(val b: CharArray, val white: Boolean, val castle: Int, val ep: Int) {
+
+              companion object {
+                  fun start(): Position {
+                      val b = CharArray(64) { ' ' }
+                      val back = "RNBQKBNR"
+                      for (f in 0 until 8) {
+                          b[f] = back[f]
+                          b[8 + f] = 'P'
+                          b[48 + f] = 'p'
+                          b[56 + f] = back[f].lowercaseChar()
+                      }
+                      return Position(b, true, 15, -1)
+                  }
+
+                  /** Minimal FEN reader (piece placement, side, castling, en passant). */
+                  fun fromFen(fen: String): Position {
+                      val p = fen.trim().split(Regex("\\s+"))
+                      val b = CharArray(64) { ' ' }
+                      var r = 7
+                      var f = 0
+                      for (ch in p[0]) {
+                          when {
+                              ch == '/' -> { r--; f = 0 }
+                              ch.isDigit() -> f += ch - '0'
+                              else -> { b[r * 8 + f] = ch; f++ }
+                          }
+                      }
+                      val white = p.getOrElse(1) { "w" } == "w"
+                      val cs = p.getOrElse(2) { "-" }
+                      var castle = 0
+                      if ('K' in cs) castle = castle or 1
+                      if ('Q' in cs) castle = castle or 2
+                      if ('k' in cs) castle = castle or 4
+                      if ('q' in cs) castle = castle or 8
+                      val eps = p.getOrElse(3) { "-" }
+                      val ep = if (eps.length == 2) sqIndex(eps) else -1
+                      return Position(b, white, castle, ep)
+                  }
+
+                  fun find(uci: String, legal: List<Mv>): Mv? {
+                      if (uci.length < 4) return null
+                      val from = sqIndex(uci, 0)
+                      val to = sqIndex(uci, 2)
+                      val promo = if (uci.length > 4) uci[4].uppercaseChar() else ' '
+                      return legal.firstOrNull { it.from == from && it.to == to && it.promo == promo }
+                  }
+              }
+
+              fun attacked(sq: Int, byWhite: Boolean): Boolean {
+                  val r = sq / 8
+                  val f = sq % 8
+                  val pr = if (byWhite) r - 1 else r + 1
+                  val pawn = if (byWhite) 'P' else 'p'
+                  if (pr in 0..7) {
+                      if (f > 0 && b[pr * 8 + f - 1] == pawn) return true
+                      if (f < 7 && b[pr * 8 + f + 1] == pawn) return true
+                  }
+                  val knight = if (byWhite) 'N' else 'n'
+                  for (k in KNIGHT) {
+                      val rr = r + k[0]
+                      val ff = f + k[1]
+                      if (rr in 0..7 && ff in 0..7 && b[rr * 8 + ff] == knight) return true
+                  }
+                  val king = if (byWhite) 'K' else 'k'
+                  for (d in ALL8) {
+                      val rr = r + d[0]
+                      val ff = f + d[1]
+                      if (rr in 0..7 && ff in 0..7 && b[rr * 8 + ff] == king) return true
+                  }
+                  val rook = if (byWhite) 'R' else 'r'
+                  val bishop = if (byWhite) 'B' else 'b'
+                  val queen = if (byWhite) 'Q' else 'q'
+                  for (d in ORTH) {
+                      var rr = r + d[0]
+                      var ff = f + d[1]
+                      while (rr in 0..7 && ff in 0..7) {
+                          val c = b[rr * 8 + ff]
+                          if (c != ' ') {
+                              if (c == rook || c == queen) return true
+                              break
+                          }
+                          rr += d[0]
+                          ff += d[1]
+                      }
+                  }
+                  for (d in DIAG) {
+                      var rr = r + d[0]
+                      var ff = f + d[1]
+                      while (rr in 0..7 && ff in 0..7) {
+                          val c = b[rr * 8 + ff]
+                          if (c != ' ') {
+                              if (c == bishop || c == queen) return true
+                              break
+                          }
+                          rr += d[0]
+                          ff += d[1]
+                      }
+                  }
+                  return false
+              }
+
+              fun inCheck(w: Boolean): Boolean {
+                  val k = b.indexOf(if (w) 'K' else 'k')
+                  return k >= 0 && attacked(k, !w)
+              }
+
+              private fun pseudo(): ArrayList<Mv> {
+                  val out = ArrayList<Mv>(48)
+                  for (i in 0 until 64) {
+                      val c = b[i]
+                      if (c == ' ' || isWhitePiece(c) != white) continue
+                      val r = i / 8
+                      val f = i % 8
+                      when (c.uppercaseChar()) {
+                          'P' -> {
+                              val dir = if (white) 1 else -1
+                              val startRank = if (white) 1 else 6
+                              val lastRank = if (white) 7 else 0
+                              val r1 = r + dir
+                              if (r1 !in 0..7) continue
+                              fun add(to: Int) {
+                                  if (to / 8 == lastRank) for (p in "QRBN") out.add(Mv(i, to, p)) else out.add(Mv(i, to))
+                              }
+                              if (b[r1 * 8 + f] == ' ') {
+                                  add(r1 * 8 + f)
+                                  if (r == startRank && b[(r + 2 * dir) * 8 + f] == ' ') out.add(Mv(i, (r + 2 * dir) * 8 + f))
+                              }
+                              for (df in intArrayOf(-1, 1)) {
+                                  val ff = f + df
+                                  if (ff !in 0..7) continue
+                                  val t = r1 * 8 + ff
+                                  val tc = b[t]
+                                  if (tc != ' ' && isWhitePiece(tc) != white) add(t)
+                                  else if (tc == ' ' && t == ep) out.add(Mv(i, t))
+                              }
+                          }
+                          'N' -> for (k in KNIGHT) step(out, i, r + k[0], f + k[1])
+                          'K' -> {
+                              for (d in ALL8) step(out, i, r + d[0], f + d[1])
+                              castling(out, i)
+                          }
+                          'R' -> slide(out, i, ORTH)
+                          'B' -> slide(out, i, DIAG)
+                          'Q' -> slide(out, i, ALL8)
+                      }
+                  }
+                  return out
+              }
+
+              private fun step(out: ArrayList<Mv>, from: Int, rr: Int, ff: Int) {
+                  if (rr !in 0..7 || ff !in 0..7) return
+                  val t = rr * 8 + ff
+                  val tc = b[t]
+                  if (tc == ' ' || isWhitePiece(tc) != white) out.add(Mv(from, t))
+              }
+
+              private fun slide(out: ArrayList<Mv>, from: Int, dirs: Array<IntArray>) {
+                  for (d in dirs) {
+                      var rr = from / 8 + d[0]
+                      var ff = from % 8 + d[1]
+                      while (rr in 0..7 && ff in 0..7) {
+                          val t = rr * 8 + ff
+                          val tc = b[t]
+                          if (tc == ' ') out.add(Mv(from, t))
+                          else {
+                              if (isWhitePiece(tc) != white) out.add(Mv(from, t))
+                              break
+                          }
+                          rr += d[0]
+                          ff += d[1]
+                      }
+                  }
+              }
+
+              private fun castling(out: ArrayList<Mv>, from: Int) {
+                  val base = if (white) 0 else 56
+                  if (from != base + 4) return
+                  val king = if (white) 'K' else 'k'
+                  val rook = if (white) 'R' else 'r'
+                  if (b[from] != king) return
+                  val ksBit = if (white) 1 else 4
+                  val qsBit = if (white) 2 else 8
+                  if (castle and (ksBit or qsBit) == 0) return
+                  if (attacked(from, !white)) return
+                  if (castle and ksBit != 0 && b[base + 7] == rook && b[base + 5] == ' ' && b[base + 6] == ' ' &&
+                      !attacked(base + 5, !white) && !attacked(base + 6, !white)
+                  ) out.add(Mv(from, base + 6))
+                  if (castle and qsBit != 0 && b[base] == rook && b[base + 1] == ' ' && b[base + 2] == ' ' && b[base + 3] == ' ' &&
+                      !attacked(base + 3, !white) && !attacked(base + 2, !white)
+                  ) out.add(Mv(from, base + 2))
+              }
+
+              fun after(m: Mv): Position {
+                  val nb = b.copyOf()
+                  val c = b[m.from]
+                  val up = c.uppercaseChar()
+                  var nep = -1
+                  var nc = castle
+                  nb[m.to] = c
+                  nb[m.from] = ' '
+                  if (up == 'P') {
+                      if (m.to == ep && m.from % 8 != m.to % 8) nb[m.to + (if (white) -8 else 8)] = ' '
+                      if (abs(m.to - m.from) == 16) nep = (m.from + m.to) / 2
+                      if (m.promo != ' ') nb[m.to] = if (white) m.promo.uppercaseChar() else m.promo.lowercaseChar()
+                  }
+                  if (up == 'K') {
+                      if (abs(m.to - m.from) == 2) {
+                          if (m.to > m.from) { nb[m.from + 1] = nb[m.from + 3]; nb[m.from + 3] = ' ' }
+                          else { nb[m.from - 1] = nb[m.from - 4]; nb[m.from - 4] = ' ' }
+                      }
+                      nc = nc and (if (white) 12 else 3)
+                  }
+                  for (sq in intArrayOf(m.from, m.to)) {
+                      when (sq) {
+                          0 -> nc = nc and 2.inv()
+                          7 -> nc = nc and 1.inv()
+                          56 -> nc = nc and 8.inv()
+                          63 -> nc = nc and 4.inv()
+                          4 -> nc = nc and 3.inv()
+                          60 -> nc = nc and 12.inv()
+                      }
+                  }
+                  return Position(nb, !white, nc, nep)
+              }
+
+              fun legalMoves(): List<Mv> = pseudo().filter { !after(it).inCheck(white) }
+
+              fun san(m: Mv, legal: List<Mv> = legalMoves()): String {
+                  val c = b[m.from]
+                  val up = c.uppercaseChar()
+                  val sb = StringBuilder()
+                  if (up == 'K' && abs(m.to - m.from) == 2) {
+                      sb.append(if (m.to > m.from) "O-O" else "O-O-O")
+                  } else {
+                      val capture = b[m.to] != ' ' || (up == 'P' && m.from % 8 != m.to % 8)
+                      if (up == 'P') {
+                          if (capture) sb.append('a' + m.from % 8)
+                      } else {
+                          sb.append(up)
+                          val others = legal.filter { it.to == m.to && it.from != m.from && b[it.from] == c }
+                          if (others.isNotEmpty()) {
+                              val sameFile = others.any { it.from % 8 == m.from % 8 }
+                              val sameRank = others.any { it.from / 8 == m.from / 8 }
+                              if (!sameFile) sb.append('a' + m.from % 8)
+                              else if (!sameRank) sb.append('1' + m.from / 8)
+                              else sb.append(sqName(m.from))
+                          }
+                      }
+                      if (capture) sb.append('x')
+                      sb.append(sqName(m.to))
+                      if (m.promo != ' ') sb.append('=').append(m.promo.uppercaseChar())
+                  }
+                  val n = after(m)
+                  if (n.inCheck(n.white)) sb.append(if (n.legalMoves().isEmpty()) '#' else '+')
+                  return sb.toString()
+              }
+          }
+
+          /** A game replayed from the start position: positions[i] is the board after i plies. */
+          class Replay(val positions: List<Position>, val san: List<String>, val moves: List<Mv>)
+
+          fun replay(uciMoves: List<String>): Replay {
+              var p = Position.start()
+              val positions = arrayListOf(p)
+              val san = ArrayList<String>()
+              val mvs = ArrayList<Mv>()
+              for (u in uciMoves) {
+                  val legal = p.legalMoves()
+                  val m = Position.find(u, legal) ?: break
+                  san.add(p.san(m, legal))
+                  mvs.add(m)
+                  p = p.after(m)
+                  positions.add(p)
+              }
+              return Replay(positions, san, mvs)
+          }
+
+          object Pgn {
+              private fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
+
+              /** "1. d4 d5 2. c4" on one line, no result. */
+              fun inline(san: List<String>): String {
+                  val sb = StringBuilder()
+                  for (i in san.indices) {
+                      if (i > 0) sb.append(' ')
+                      if (i % 2 == 0) sb.append("${i / 2 + 1}. ")
+                      sb.append(san[i])
+                  }
+                  return sb.toString()
+              }
+
+              /** Movetext wrapped at about 80 columns, with an optional { comment } before the result. */
+              fun movetext(san: List<String>, result: String, comment: String? = null): String {
+                  val tokens = ArrayList<String>()
+                  for (i in san.indices) {
+                      if (i % 2 == 0) tokens.add("${i / 2 + 1}.")
+                      tokens.add(san[i])
+                  }
+                  if (comment != null) tokens.add("{ " + comment.replace("}", ")") + " }")
+                  tokens.add(result)
+                  val sb = StringBuilder()
+                  var col = 0
+                  for (t in tokens) {
+                      if (col > 0 && col + 1 + t.length > 80) { sb.append('\n'); col = 0 }
+                      else if (col > 0) { sb.append(' '); col++ }
+                      sb.append(t)
+                      col += t.length
+                  }
+                  return sb.toString()
+              }
+
+              fun game(headers: List<Pair<String, String>>, uciMoves: List<String>, result: String, comment: String? = null): String {
+                  val sb = StringBuilder()
+                  for ((k, v) in headers) sb.append("[$k \"${esc(v)}\"]\n")
+                  sb.append("[Result \"$result\"]\n\n")
+                  sb.append(movetext(replay(uciMoves).san, result, comment))
+                  sb.append("\n\n")
+                  return sb.toString()
+              }
+          }
+          EOF_N1
+          cat > app/src/main/java/com/openinglab/Export.kt <<'EOF_N2'
+          package com.openinglab
+
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          /** PGN builders. These replay moves with the built-in chess core, so run them off the UI thread for big batches. */
+          object Export {
+              private fun today(): String = SimpleDateFormat("yyyy.MM.dd", Locale.US).format(Date())
+
+              private fun termination(t: String) = when (t) {
+                  "adjudicated" -> "adjudication"
+                  "move limit" -> "unterminated"
+                  else -> "normal"
+              }
+
+              fun percent(l: LineStat): String = "%.1f%%".format(l.score() * 100)
+
+              fun gamePgn(g: GameRecord, oppName: String): String {
+                  val white = if (g.opening.sfWhite) "Stockfish" else oppName
+                  val black = if (g.opening.sfWhite) oppName else "Stockfish"
+                  return Pgn.game(
+                      listOf(
+                          "Event" to "Opening Lab",
+                          "Site" to "Android",
+                          "Date" to today(),
+                          "Round" to g.round.toString(),
+                          "White" to white,
+                          "Black" to black,
+                          "Opening" to g.opening.name,
+                          "Termination" to termination(g.termination),
+                      ),
+                      g.moves, g.result,
+                  )
+              }
+
+              fun gamesPgn(r: Results): String {
+                  val sb = StringBuilder()
+                  for (g in r.games) sb.append(gamePgn(g, r.oppName))
+                  return sb.toString()
+              }
+
+              fun linePgn(l: LineStat, oppName: String): String {
+                  val white = if (l.opening.sfWhite) "Stockfish" else oppName
+                  val black = if (l.opening.sfWhite) oppName else "Stockfish"
+                  val comment = "${l.games()} games, Stockfish ${percent(l)} (+${l.sfWin.get()} =${l.draw.get()} -${l.oppWin.get()})"
+                  return Pgn.game(
+                      listOf(
+                          "Event" to "Opening Lab line",
+                          "Site" to "Android",
+                          "Date" to today(),
+                          "White" to white,
+                          "Black" to black,
+                          "Opening" to l.opening.name,
+                      ),
+                      l.moves, "*", comment,
+                  )
+              }
+
+              /** Every distinct line as its own PGN game, most played first. Imports straight into a Lichess study or a GUI. */
+              fun linesPgn(r: Results): String {
+                  val sb = StringBuilder()
+                  for (l in r.lines.sortedByDescending { it.games() }) sb.append(linePgn(l, r.oppName))
+                  return sb.toString()
+              }
+          }
+          EOF_N2
+          cat > app/src/main/java/com/openinglab/BoardView.kt <<'EOF_N3'
+          package com.openinglab
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.view.View
+
+          /**
+           * Chess board. It is always a square view and the cell size is a whole number of pixels,
+           * so every square is an exact square (no stretching), centred in whatever space it gets.
+           */
+          class BoardView(context: Context) : View(context) {
+              private var position: Position = Position.start()
+              private var lastMove: Mv? = null
+              var flipped = false
+                  private set
+
+              private val maxPx = (560 * resources.displayMetrics.density).toInt()
+
+              private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val piecePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              private val lightColor = Color.rgb(0xF0, 0xD9, 0xB5)
+              private val darkColor = Color.rgb(0xB5, 0x88, 0x63)
+
+              init {
+                  piecePaint.textAlign = Paint.Align.CENTER
+                  piecePaint.typeface = Typeface.DEFAULT
+                  outlinePaint.textAlign = Paint.Align.CENTER
+                  outlinePaint.typeface = Typeface.DEFAULT
+                  outlinePaint.style = Paint.Style.STROKE
+                  labelPaint.typeface = Typeface.DEFAULT_BOLD
+              }
+
+              fun setPosition(p: Position, last: Mv?) {
+                  position = p
+                  lastMove = last
+                  invalidate()
+              }
+
+              fun flip() {
+                  flipped = !flipped
+                  invalidate()
+              }
+
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  val ws = MeasureSpec.getSize(widthMeasureSpec)
+                  val hs = MeasureSpec.getSize(heightMeasureSpec)
+                  val hm = MeasureSpec.getMode(heightMeasureSpec)
+                  var size = if (hm == MeasureSpec.UNSPECIFIED || hs == 0) ws else minOf(ws, hs)
+                  size = minOf(size, maxPx)
+                  setMeasuredDimension(size, size)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val cell = minOf(width, height) / 8
+                  if (cell <= 0) return
+                  val cf = cell.toFloat()
+                  val ox = (width - cell * 8) / 2
+                  val oy = (height - cell * 8) / 2
+
+                  piecePaint.textSize = cf * 0.82f
+                  outlinePaint.textSize = cf * 0.82f
+                  outlinePaint.strokeWidth = cf * 0.05f
+                  labelPaint.textSize = cf * 0.18f
+                  val fm = piecePaint.fontMetrics
+                  val dy = cf / 2f - (fm.ascent + fm.descent) / 2f
+
+                  val last = lastMove
+                  val whiteToMove = position.white
+                  val checkedKing = if (position.inCheck(whiteToMove)) position.b.indexOf(if (whiteToMove) 'K' else 'k') else -1
+
+                  for (row in 0 until 8) {
+                      for (col in 0 until 8) {
+                          val file = if (flipped) 7 - col else col
+                          val rank = if (flipped) row else 7 - row
+                          val sq = rank * 8 + file
+                          val left = (ox + col * cell).toFloat()
+                          val top = (oy + row * cell).toFloat()
+                          val dark = (file + rank) % 2 == 0
+
+                          fillPaint.color = if (dark) darkColor else lightColor
+                          canvas.drawRect(left, top, left + cf, top + cf, fillPaint)
+
+                          if (last != null && (sq == last.from || sq == last.to)) {
+                              fillPaint.color = Color.argb(140, 0xF6, 0xF6, 0x69)
+                              canvas.drawRect(left, top, left + cf, top + cf, fillPaint)
+                          }
+                          if (sq == checkedKing) {
+                              fillPaint.color = Color.argb(150, 0xE5, 0x39, 0x35)
+                              canvas.drawRect(left, top, left + cf, top + cf, fillPaint)
+                          }
+
+                          labelPaint.color = if (dark) lightColor else darkColor
+                          if (col == 0) {
+                              labelPaint.textAlign = Paint.Align.LEFT
+                              canvas.drawText(('1' + rank).toString(), left + cf * 0.05f, top + cf * 0.2f, labelPaint)
+                          }
+                          if (row == 7) {
+                              labelPaint.textAlign = Paint.Align.RIGHT
+                              canvas.drawText(('a' + file).toString(), left + cf * 0.95f, top + cf * 0.95f, labelPaint)
+                          }
+
+                          val c = position.b[sq]
+                          if (c != ' ') {
+                              val glyph = glyphFor(c.uppercaseChar())
+                              val isWhite = c in 'A'..'Z'
+                              val x = left + cf / 2f
+                              val y = top + dy
+                              outlinePaint.color = if (isWhite) Color.rgb(0x2B, 0x2B, 0x2B) else Color.rgb(0xF2, 0xF2, 0xF2)
+                              outlinePaint.strokeWidth = if (isWhite) cf * 0.05f else cf * 0.022f
+                              canvas.drawText(glyph, x, y, outlinePaint)
+                              piecePaint.color = if (isWhite) Color.WHITE else Color.rgb(0x15, 0x15, 0x15)
+                              canvas.drawText(glyph, x, y, piecePaint)
+                          }
+                      }
+                  }
+              }
+
+              private fun glyphFor(up: Char): String = when (up) {
+                  'K' -> "♚"
+                  'Q' -> "♛"
+                  'R' -> "♜"
+                  'B' -> "♝"
+                  'N' -> "♞"
+                  else -> "♟︎" // VS15: ask for the text glyph, not the emoji pawn
+              }
+          }
+          EOF_N3
+          cat > scripts/organize.sh <<'EOF_8'
+          #!/usr/bin/env bash
+          # Finds engine files anywhere in the repo (including inside zips) and sorts them into place.
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+
+          mkdir -p incoming engines/maia engines/wasm engines/stockfish engines/lc0 openings
+
+          scan() {
+            find . \( -path ./.git -o -path ./.github -o -path ./build -o -path ./dist -o -path ./engines \
+                      -o -path ./engines-build -o -path ./.gradle -o -path ./scripts -o -path ./src \) -prune -o -type f -print
+          }
+
+          # 1) unpack archives found anywhere
+          mapfile -t archives < <(scan | grep -iE '\.(zip|tar|tgz|tar\.gz)$' || true)
+          for a in "${archives[@]}"; do
+            d="incoming/_unpacked/$(basename "$a")"; mkdir -p "$d"
+            case "${a,,}" in
+              *.zip) unzip -oq "$a" -d "$d" ;;
+              *)     tar -xf "$a" -C "$d" ;;
+            esac
+          done
+
+          # 2) sort files into place
+          while IFS= read -r f; do
+            b="$(basename "$f")"; lb="${b,,}"
+            case "$lb" in *.zip|*.tar|*.tgz|*.tar.gz) continue ;; esac
+            dest=""
+            case "$lb" in
+              *.pb.gz|*_pb.gz|*-pb.gz|*.pb)
+                dest=engines/maia
+                b="$(printf '%s' "$b" | sed -E 's/[_-]pb\.gz$/.pb.gz/I')" ;;   # browsers rename .pb.gz to _pb.gz
+              stockfish*.js|stockfish*.wasm) dest=engines/wasm ;;
+              openings*.txt)                 dest=openings ;;
+            esac
+            if [ -n "$dest" ] && ! [ "$f" -ef "$dest/$b" ]; then
+              cp -f "$f" "$dest/$b"; echo "  $f -> $dest/$b"
+            fi
+          done < <(scan)
+
+          if [ -z "$(find engines/maia -type f -print -quit)" ]; then
+            echo "::error::No Maia weights found. Add maia-1100.pb.gz (or maia-1100_pb.gz, or a zip with it) anywhere in the repo, e.g. incoming/"
+            echo "Files in repo:"; scan | head -50
+            exit 1
+          fi
+          echo "Organized:"; ls -la engines/maia engines/wasm openings
+          EOF_8
+          cat > scripts/build-android-engines.sh <<'EOF_9'
+          #!/usr/bin/env bash
+          # Cross-compiles Stockfish for Android arm64 with the NDK.
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+          : "${ANDROID_NDK_HOME:?ANDROID_NDK_HOME not set}"
+          TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="$TC/bin:$PATH"
+
+          mkdir -p native-build/lib
+          cd native-build
+          rm -rf sf-src
+          git clone --depth 1 --branch "${SF_REF:-master}" https://github.com/official-stockfish/Stockfish.git sf-src
+          make -C sf-src/src -j"$(nproc)" build ARCH=armv8 COMP=ndk STRIP=true
+          cp sf-src/src/stockfish lib/libstockfish.so
+          cp "$TC/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" lib/
+          file lib/libstockfish.so
+          ls -la lib
+          EOF_9
+          cat > scripts/build-lc0-android.sh <<'EOF_10'
+          #!/usr/bin/env bash
+          # Best effort: cross-compile Lc0 (runs Maia) for Android arm64. Tries a few option sets.
+          set -uo pipefail
+          cd "$(dirname "$0")/.."
+          : "${ANDROID_NDK_HOME:?ANDROID_NDK_HOME not set}"
+          TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build libeigen3-dev pkg-config
+
+          mkdir -p native-build/lib
+          cd native-build
+          [ -d lc0-src ] || git clone --depth 1 --branch "${LC0_REF:-release/0.32}" --recurse-submodules https://github.com/LeelaChessZero/lc0.git lc0-src
+
+          cat > android-aarch64.ini <<INI
+          [binaries]
+          c = '$TC/aarch64-linux-android26-clang'
+          cpp = '$TC/aarch64-linux-android26-clang++'
+          ar = '$TC/llvm-ar'
+          strip = '$TC/llvm-strip'
+          pkg-config = 'pkg-config'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          INI
+
+          try_build() {
+            echo "=== meson options: $* ==="
+            rm -rf build-android
+            meson setup build-android lc0-src --cross-file android-aarch64.ini --buildtype=release "$@" \
+              && ninja -C build-android lc0
+          }
+
+          if try_build -Dgtest=false -Dblas=true -Deigen=true -Dopenblas=false \
+            || try_build -Dgtest=false -Dblas=true -Deigen=true \
+            || try_build -Dgtest=false -Deigen=true \
+            || try_build -Dgtest=false; then
+            cp build-android/lc0 lib/liblc0.so
+            file lib/liblc0.so
+            echo "Lc0 for Android built."
+          else
+            echo "Lc0 for Android did NOT build; the APK will use limited-strength Stockfish as the opponent."
+            exit 1
+          fi
+          EOF_10
+          chmod +x scripts/*.sh
+
+      - name: Find and organize engine files
+        run: bash scripts/organize.sh
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: Restore native engine cache
+        uses: actions/cache@v4
+        with:
+          path: native-build/lib
+          key: android-engines-${{ env.SF_REF }}-${{ env.LC0_REF }}-${{ env.NATIVE_CACHE_VERSION }}
+
+      - name: Build Stockfish for Android
+        if: ${{ hashFiles('native-build/lib/libstockfish.so') == '' }}
+        run: bash scripts/build-android-engines.sh
+
+      - name: Build Lc0 (Maia) for Android - best effort
+        if: ${{ hashFiles('native-build/lib/liblc0.so') == '' }}
+        continue-on-error: true
+        run: bash scripts/build-lc0-android.sh
+
+      - name: Stage engines and Maia weights into the app
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/assets
+          cp native-build/lib/*.so app/src/main/jniLibs/arm64-v8a/
+          W="$(find engines/maia -type f | head -1)"
+          # Shipped as maia.bin (not .pb.gz) so nothing in the asset pipeline treats it as a gzip file.
+          cp "$W" app/src/main/assets/maia.bin
+          # Second copy as a native lib: it is extracted to disk at install and used as a fallback.
+          cp "$W" app/src/main/jniLibs/arm64-v8a/libmaia.so
+          ls -la app/src/main/jniLibs/arm64-v8a app/src/main/assets
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build APK
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: opening-lab-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/debug/app-debug.apk
