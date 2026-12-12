@@ -1,0 +1,2472 @@
+name: build-apk
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SF_REF: master
+  LC0_REF: release/0.32
+  NATIVE_CACHE_VERSION: v1   # bump to force rebuilding the Android engines
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          set -euo pipefail
+          mkdir -p scripts app/src/main/java/com/openinglab app/src/main/assets app/src/main/jniLibs/arm64-v8a incoming
+          cat > settings.gradle.kts <<'EOF_0'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven("https://jitpack.io")
+              }
+          }
+          rootProject.name = "opening-lab"
+          include(":app")
+          EOF_0
+          cat > build.gradle.kts <<'EOF_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          EOF_1
+          cat > gradle.properties <<'EOF_2'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          EOF_2
+          cat > app/build.gradle.kts <<'EOF_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.openinglab"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.openinglab"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+                  ndk { abiFilters += "arm64-v8a" }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+
+              // Engines are shipped as lib*.so files and executed from the native lib folder,
+              // so they must be extracted on install.
+              packaging { jniLibs { useLegacyPackaging = true } }
+          }
+          EOF_3
+          cat > app/src/main/AndroidManifest.xml <<'EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="false"
+                  android:label="Opening Lab"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_4
+          cat > app/src/main/java/com/openinglab/UciEngine.kt <<'EOF_5'
+          package com.openinglab
+
+          import java.io.BufferedReader
+          import java.io.BufferedWriter
+          import java.io.File
+          import java.io.InputStreamReader
+          import java.io.OutputStreamWriter
+
+          class Candidate(val move: String, val cp: Int)
+          class SearchResult(val best: String, val candidates: List<Candidate>)
+
+          /** One long-lived UCI engine process. Never restarted between games (the main speed win). */
+          class UciEngine(
+              private val command: List<String>,
+              private val name: String,
+              env: Map<String, String> = emptyMap(),
+          ) : AutoCloseable {
+              private val proc: Process
+              private val out: BufferedWriter
+              private val inp: BufferedReader
+              private var multiPv = 1
+
+              init {
+                  val pb = ProcessBuilder(command)
+                  pb.environment()["OPENBLAS_NUM_THREADS"] = "1"
+                  pb.environment().putAll(env)
+                  pb.redirectError(File("/dev/null"))  // Redirect.DISCARD is Java 9+, missing from Android's API
+                  pb.directory(File(command[0]).absoluteFile.parentFile)
+                  proc = pb.start()
+                  out = BufferedWriter(OutputStreamWriter(proc.outputStream), 1 shl 14)
+                  inp = BufferedReader(InputStreamReader(proc.inputStream), 1 shl 16)
+              }
+
+              fun send(vararg lines: String) {
+                  for (l in lines) {
+                      out.write(l)
+                      out.write("\n")
+                  }
+                  out.flush()
+              }
+
+              private fun readLine(): String =
+                  inp.readLine() ?: throw IllegalStateException("$name exited unexpectedly: ${command.joinToString(" ")}")
+
+              private fun waitFor(prefix: String) {
+                  while (!readLine().startsWith(prefix)) { /* skip */ }
+              }
+
+              fun start(options: Map<String, String> = emptyMap()) {
+                  send("uci")
+                  waitFor("uciok")
+                  for ((k, v) in options) send("setoption name $k value $v")
+                  send("isready")
+                  waitFor("readyok")
+              }
+
+              fun newGame() = send("ucinewgame")
+
+              fun setMultiPv(n: Int) {
+                  if (n != multiPv) {
+                      send("setoption name MultiPV value $n")
+                      multiPv = n
+                  }
+              }
+
+              /** position + go in a single write/flush. */
+              fun search(positionCmd: String, goCmd: String): SearchResult {
+                  send(positionCmd, goCmd)
+                  val moves = arrayOfNulls<String>(8)
+                  val scores = IntArray(8)
+                  while (true) {
+                      val line = readLine()
+                      if (line.startsWith("bestmove")) {
+                          val best = line.split(' ').getOrElse(1) { "(none)" }
+                          val cands = ArrayList<Candidate>(4)
+                          for (i in 0 until 8) {
+                              val m = moves[i]
+                              if (m != null) cands.add(Candidate(m, scores[i]))
+                          }
+                          return SearchResult(best, cands)
+                      }
+                      if (line.startsWith("info") && line.contains(" pv ") && !line.contains("bound ")) {
+                          val t = line.split(' ')
+                          var mpv = 1
+                          var score: Int? = null
+                          var move: String? = null
+                          var i = 1
+                          while (i < t.size) {
+                              when (t[i]) {
+                                  "multipv" -> { mpv = t[i + 1].toInt(); i += 2 }
+                                  "score" -> {
+                                      val v = t[i + 2].toInt()
+                                      score = if (t[i + 1] == "cp") v else if (v > 0) 10000 - v else -10000 - v
+                                      i += 3
+                                  }
+                                  "pv" -> { move = t.getOrNull(i + 1); i = t.size }
+                                  else -> i++
+                              }
+                          }
+                          if (score != null && move != null && mpv in 1..8) {
+                              moves[mpv - 1] = move
+                              scores[mpv - 1] = score
+                          }
+                      }
+                  }
+              }
+
+              /** Lc0 with VerboseMoveStats: returns the best move and every move's probability (0..1). */
+              fun policy(positionCmd: String, goCmd: String): Pair<String, List<Pair<String, Double>>> {
+                  send(positionCmd, goCmd)
+                  val pattern = Regex("^info string (\\S+)\\s.*?\\(P:\\s*([0-9.]+)%\\)")
+                  val probs = ArrayList<Pair<String, Double>>()
+                  while (true) {
+                      val line = readLine()
+                      if (line.startsWith("bestmove")) return Pair(line.split(' ').getOrElse(1) { "(none)" }, probs)
+                      val m = pattern.find(line) ?: continue
+                      val p = m.groupValues[2].toDoubleOrNull() ?: continue
+                      probs.add(Pair(m.groupValues[1], p / 100.0))
+                  }
+              }
+
+              override fun close() {
+                  try { send("quit") } catch (_: Exception) { }
+                  proc.destroy()
+              }
+          }
+          EOF_5
+          cat > app/src/main/java/com/openinglab/Core.kt <<'EOF_6'
+          package com.openinglab
+
+          import java.io.File
+          import java.util.Locale
+          import java.util.Random
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.atomic.AtomicBoolean
+          import java.util.concurrent.atomic.AtomicInteger
+          import kotlin.math.ln
+          import kotlin.math.max
+          import kotlin.math.min
+          import kotlin.math.pow
+          import kotlin.math.sqrt
+
+          const val MAX_GAMES_KEPT = 20000
+
+          /** Advantages are capped at +/- this many centipawns, so one mate does not drown everything else. */
+          const val ADV_CAP = 600
+
+          class Settings(
+              val games: Int = 2000,
+              val seconds: Int = 300,
+              val workers: Int = 2,
+              val sfNodes: Int = 1000,
+              val judgeNodes: Int = 20000,
+              val learnMoves: Int = 10,
+              val followMoves: Int = 4,
+              val multiPv: Int = 4,
+              val maxLoss: Int = 60,
+              val curiosity: Int = 100,
+              val variety: Int = 100,
+              val examGames: Int = 40,
+          )
+
+          class Opening(val name: String, val sfWhite: Boolean, val moves: List<String>)
+
+          /** The "intermediate" side: Maia through Lc0, or a weakened Stockfish if Lc0 isn't available. */
+          class Opponent(
+              val command: List<String>,
+              val options: Map<String, String>,
+              val go: String,
+              val label: String,
+              val name: String,
+              val hasPolicy: Boolean,
+          )
+
+          /** "+1.35" style pawns, from centipawns. */
+          fun pawns(cp: Double): String = String.format(Locale.US, "%+.2f", cp / 100.0)
+
+          /** One game: the opening up to the judging point, and Stockfish's advantage there. */
+          class GameRecord(
+              val round: Int,
+              val opening: Opening,
+              val moves: List<String>,
+              val cp: Int,
+              val termination: String,
+          ) {
+              val result: String
+                  get() = when {
+                      termination == "stalemate" -> "1/2-1/2"
+                      termination != "checkmate" -> "*"
+                      (cp > 0) == opening.sfWhite -> "1-0"
+                      else -> "0-1"
+                  }
+          }
+
+          /** A move sequence with its average advantage. */
+          class Line(val opening: Opening, val moves: List<String>) {
+              var games = 0
+              var sum = 0.0
+              @Volatile var sample: GameRecord? = null
+              @Volatile var sanText: String? = null
+
+              @Synchronized
+              fun add(cp: Double, record: GameRecord) {
+                  games++
+                  sum += cp
+                  if (sample == null) sample = record
+              }
+
+              fun average(): Double = if (games == 0) 0.0 else sum / games
+
+              /** Pulled towards 0.00 for small samples, so one lucky blunder does not top the ranking. */
+              fun ranked(): Double = sum / (games + 2)
+          }
+
+          class Results(
+              val report: String,
+              val csv: String,
+              val games: List<GameRecord>,
+              val lines: List<Line>,
+              val book: List<Line>,
+              val oppName: String,
+          )
+
+          // ---------------------------------------------------------------------- openings input
+
+          /** Accepts UCI (d2d4) or normal notation (d4, Nf3, O-O), with or without move numbers. */
+          private fun parseMoves(text: String, name: String): List<String> {
+              var pos = Position.start()
+              val out = ArrayList<String>()
+              for (raw in text.split(Regex("\\s+"))) {
+                  val tok = raw.replaceFirst(Regex("^\\d+\\.+"), "").trimEnd('+', '#', '!', '?').replace('0', 'O')
+                  if (tok.isEmpty()) continue
+                  val legal = pos.legalMoves()
+                  val m = legal.firstOrNull { it.uci() == tok }
+                      ?: legal.firstOrNull { pos.san(it, legal).trimEnd('+', '#') == tok }
+                      ?: throw IllegalArgumentException("$name: illegal or unreadable move '$raw'")
+                  out.add(m.uci())
+                  pos = pos.after(m)
+              }
+              return out
+          }
+
+          fun parseOpenings(text: String): List<Opening> {
+              val out = ArrayList<Opening>()
+              for (raw in text.lines()) {
+                  val line = raw.trim()
+                  if (line.isEmpty() || line.startsWith("#")) continue
+                  val p = line.split("|").map { it.trim() }
+                  require(p.size == 3) { "Bad line (need: name | white/black/both | moves): $line" }
+                  val color = p[1].lowercase()
+                  require(color == "white" || color == "black" || color == "both") { "Colour must be white, black or both: $line" }
+                  val moves = parseMoves(p[2], p[0])
+                  if (color != "black") out.add(Opening(if (color == "both") p[0] + " (W)" else p[0], true, moves))
+                  if (color != "white") out.add(Opening(if (color == "both") p[0] + " (B)" else p[0], false, moves))
+              }
+              require(out.isNotEmpty()) { "No openings given" }
+              return out
+          }
+
+          // ---------------------------------------------------------------------- the memory
+
+          /** Identifies a position, so different move orders share what was learned. */
+          fun positionKey(p: Position): String =
+              String(p.b).replace(' ', '.') + (if (p.white) "w" else "b") + p.castle + ":" + p.ep
+
+          /** Maia's replies to one Stockfish move, and how the games went after each. */
+          class Reply(var child: String) {
+              var n = 0
+              var sum = 0.0
+              var pending = 0
+          }
+
+          /** A move Stockfish can choose in a position. */
+          class Edge(val move: String, var prior: Int) {
+              @Volatile var oppKey = ""
+              var n = 0
+              var pending = 0
+              val replies = LinkedHashMap<String, Reply>()
+          }
+
+          class Node(var edges: List<Edge>) {
+              var n = 0
+              var value = 0.0
+              var deepened = false
+          }
+
+          /** One decision made during a game: the position, Stockfish's move and Maia's answer. */
+          class Step(val node: Node, val edge: Edge) {
+              var reply: Reply? = null
+          }
+
+          /**
+           * Everything learned, saved to disk so each run continues where the last one stopped.
+           *
+           * Values are "expectimax": at Stockfish's turn a position is worth its BEST move (so bad
+           * experiments do not drag it down), and at Maia's turn it is the average of Maia's replies
+           * weighted by how likely a human is to play them (not by how often they happened to be sampled).
+           */
+          class Book(private val file: File, private val variety: Int) {
+              private val nodes = HashMap<String, Node>()
+              val policy = ConcurrentHashMap<String, List<Pair<String, Double>>>()
+
+              @Synchronized fun size(): Int = nodes.size
+
+              @Synchronized fun node(key: String): Node? = nodes[key]
+
+              @Synchronized
+              fun add(key: String, node: Node): Node = nodes.getOrPut(key) {
+                  node.value = node.edges.firstOrNull()?.prior?.toDouble() ?: 0.0
+                  node
+              }
+
+              /** The opponent model: the replies worth considering and their probabilities. */
+              fun odds(raw: List<Pair<String, Double>>): List<Pair<String, Double>> {
+                  if (variety <= 0 || raw.size <= 1) return listOf(Pair(raw[0].first, 1.0))
+                  val pool = raw.filterIndexed { i, m -> i == 0 || m.second >= 0.05 }
+                  val weights = pool.map { it.second.pow(100.0 / variety) }
+                  val total = weights.sum()
+                  if (total <= 0.0) return listOf(Pair(raw[0].first, 1.0))
+                  return pool.indices.map { Pair(pool[it].first, weights[it] / total) }
+              }
+
+              /** What an edge is worth from the games behind it, or null if there are none. */
+              private fun measured(e: Edge): Double? {
+                  val probs = policy[e.oppKey]?.let { odds(it).toMap() } ?: emptyMap()
+                  var weight = 0.0
+                  var total = 0.0
+                  for ((move, r) in e.replies) {
+                      if (r.n == 0) continue
+                      val child = nodes[r.child]
+                      // once the next position has been studied, its best-move value beats a plain average
+                      val v = if (child != null && child.n >= 2) child.value else r.sum / r.n
+                      val p = probs[move] ?: 0.01
+                      weight += p
+                      total += p * v
+                  }
+                  return if (weight == 0.0) null else total / weight
+              }
+
+              /** Value of every edge: the measurement, blended with the engine's opinion while data is thin. */
+              private fun values(node: Node): Map<Edge, Double> {
+                  val seen = node.edges.associateWith { measured(it) }
+                  var count = 0
+                  var total = 0.0
+                  for (e in node.edges) {
+                      val v = seen[e] ?: continue
+                      count += e.n
+                      total += e.n * v
+                  }
+                  val level = if (count == 0) 0.0 else total / count
+                  val bestPrior = node.edges.maxOfOrNull { it.prior } ?: 0
+                  return node.edges.associateWith { e ->
+                      val expected = (if (count == 0) bestPrior.toDouble() else level) + (e.prior - bestPrior)
+                      val m = seen[e]
+                      if (m == null) expected else (e.n * m + 3 * expected) / (e.n + 3)
+                  }
+              }
+
+              /**
+               * UCT selection. Starts with the engine's top moves and widens to more candidates as the
+               * position is visited more. Balances "best so far" against "not tried enough".
+               */
+              @Synchronized
+              fun select(node: Node, curiosity: Double): Edge {
+                  val total = node.n + node.edges.sumOf { it.pending }
+                  val width = min(node.edges.size, 1 + sqrt(total / 2.0).toInt())
+                  val open = node.edges.subList(0, width)
+                  val q = values(node)
+                  val pick = open.firstOrNull { it.n + it.pending == 0 }
+                      ?: open.maxByOrNull { q.getValue(it) + curiosity * sqrt(ln(total + 1.0) / (it.n + it.pending)) }!!
+                  pick.pending++
+                  return pick
+              }
+
+              /**
+               * Picks Maia's reply so the share of games matches the probabilities. Much less luck than
+               * random sampling: a 20% reply gets very close to 20% of the games.
+               */
+              @Synchronized
+              fun chooseReply(edge: Edge, odds: List<Pair<String, Double>>): String {
+                  var total = 0
+                  for (r in edge.replies.values) total += r.n + r.pending
+                  return odds.maxByOrNull { (move, p) ->
+                      val r = edge.replies[move]
+                      p * (total + 1) - (if (r == null) 0 else r.n + r.pending)
+                  }!!.first
+              }
+
+              @Synchronized
+              fun reply(edge: Edge, move: String, childKey: String): Reply {
+                  val r = edge.replies.getOrPut(move) { Reply(childKey) }
+                  r.pending++
+                  return r
+              }
+
+              /** Sends a result back up the line, deepest position first. */
+              @Synchronized
+              fun backup(path: List<Step>, cp: Double) {
+                  for (step in path.asReversed()) {
+                      step.node.n++
+                      step.edge.n++
+                      step.edge.pending--
+                      step.reply?.let {
+                          it.n++
+                          it.sum += cp
+                          it.pending--
+                      }
+                      val q = values(step.node)
+                      step.node.value = step.node.edges.filter { it.n > 0 }.maxOfOrNull { q.getValue(it) } ?: cp
+                  }
+              }
+
+              /** True once per popular position: time to give it a second, deeper look. */
+              @Synchronized
+              fun claimDeepen(node: Node): Boolean {
+                  if (node.deepened || node.n < 40) return false
+                  node.deepened = true
+                  return true
+              }
+
+              @Synchronized
+              fun merge(node: Node, fresh: List<Edge>) {
+                  val old = node.edges.associateBy { it.move }
+                  val out = fresh.map { f -> old[f.move]?.also { it.prior = f.prior } ?: f }
+                  val keep = out.map { it.move }.toSet()
+                  // moves that already have games stay, even if the deeper search dropped them
+                  node.edges = (out + node.edges.filter { it.move !in keep && it.n + it.pending > 0 })
+                      .sortedByDescending { it.prior }
+              }
+
+              /** Tried moves with their values, safest bet first (a move with few games is marked down). */
+              @Synchronized
+              fun ranked(node: Node): List<Pair<Edge, Double>> {
+                  val q = values(node)
+                  return node.edges.filter { it.n > 0 }
+                      .map { Pair(it, q.getValue(it)) }
+                      .sortedByDescending { it.second - 150.0 / sqrt(it.first.n.toDouble()) }
+              }
+
+              fun load() {
+                  if (!file.exists()) return
+                  file.forEachLine { line ->
+                      try {
+                          val p = line.split('\t')
+                          when (p[0]) {
+                              "N" -> {
+                                  val node = Node(emptyList())
+                                  node.n = p[2].toInt()
+                                  node.value = p[3].toDouble()
+                                  node.deepened = p[4] == "1"
+                                  nodes[p[1]] = node
+                              }
+                              "E" -> {
+                                  val node = nodes[p[1]]
+                                  if (node != null) {
+                                      val e = Edge(p[2], p[3].toInt())
+                                      e.oppKey = p[4]
+                                      e.n = p[5].toInt()
+                                      for (item in p[6].split(';')) {
+                                          if (item.isEmpty()) continue
+                                          val f = item.split(',')
+                                          val r = Reply(f[3])
+                                          r.n = f[1].toInt()
+                                          r.sum = f[2].toDouble()
+                                          e.replies[f[0]] = r
+                                      }
+                                      node.edges = node.edges + e
+                                  }
+                              }
+                              "P" -> {
+                                  policy[p[1]] = p[2].split(';').filter { it.isNotEmpty() }.map { item ->
+                                      val f = item.split(',')
+                                      Pair(f[0], f[1].toDouble())
+                                  }
+                              }
+                              else -> {}
+                          }
+                          Unit
+                      } catch (_: Exception) {
+                          // a damaged line only loses that one entry
+                      }
+                  }
+              }
+
+              @Synchronized
+              fun save() {
+                  val tmp = File(file.path + ".tmp")
+                  tmp.bufferedWriter().use { w ->
+                      for ((key, node) in nodes) {
+                          w.write("N\t$key\t${node.n}\t${node.value}\t${if (node.deepened) 1 else 0}\n")
+                          for (e in node.edges) {
+                              w.write("E\t$key\t${e.move}\t${e.prior}\t${e.oppKey}\t${e.n}\t")
+                              for ((m, r) in e.replies) w.write("$m,${r.n},${r.sum},${r.child};")
+                              w.write("\n")
+                          }
+                      }
+                      for ((key, moves) in policy) {
+                          w.write("P\t$key\t")
+                          for ((m, p) in moves) w.write("$m,$p;")
+                          w.write("\n")
+                      }
+                  }
+                  if (!tmp.renameTo(file)) {
+                      tmp.copyTo(file, overwrite = true)
+                      tmp.delete()
+                  }
+              }
+          }
+
+          // ---------------------------------------------------------------------- playing
+
+          private val CASTLE_ALIAS = mapOf("e1h1" to "e1g1", "e1a1" to "e1c1", "e8h8" to "e8g8", "e8a8" to "e8c8")
+
+          class Runner(
+              private val s: Settings,
+              private val env: Map<String, String>,
+              private val sfBin: String,
+              private val opp: Opponent,
+              private val openings: List<Opening>,
+              private val stop: AtomicBoolean,
+              private val book: Book,
+          ) {
+              private val done = AtomicInteger()
+              private val next = AtomicInteger()
+              private val examDone = AtomicInteger()
+              private val examNext = AtomicInteger()
+              @Volatile private var failure: String? = null
+              private val deadline = if (s.seconds > 0) System.nanoTime() + s.seconds * 1_000_000_000L else Long.MAX_VALUE
+
+              private val judged = ConcurrentHashMap<String, Int>()
+              private val quick = ConcurrentHashMap<String, String>()
+              private val solid = ConcurrentHashMap<String, String>()
+
+              private val games = ArrayList<GameRecord>()
+              private val history = openings.map { ArrayList<Int>() }
+              private val lines = ConcurrentHashMap<String, Line>()
+
+              // exam[opening][arm][game]; arm 0 = learned book, arm 1 = plain Stockfish
+              private val exam = openings.map { Array(2) { arrayOfNulls<Int>(s.examGames) } }
+
+              fun run(progress: (String) -> Unit): Results {
+                  book.load()
+                  val known = book.size()
+                  val t0 = System.nanoTime()
+
+                  pool(progress, { sf, oe, rng ->
+                      while (!stop.get() && System.nanoTime() < deadline) {
+                          val idx = next.getAndIncrement()
+                          if (idx >= s.games) break
+                          playGame(sf, oe, idx, idx % openings.size, rng)
+                          done.incrementAndGet()
+                      }
+                  }) {
+                      val d = done.get()
+                      val recent = synchronized(games) { games.takeLast(100).map { it.cp } }
+                      val avg = if (recent.isEmpty()) 0.0 else recent.average()
+                      String.format(
+                          Locale.US, "Learning: %d / %d games   %.1f games/s\n%d positions learned\nlast %d games: %s",
+                          d, s.games, d / max((System.nanoTime() - t0) / 1e9, 0.001), book.size(), recent.size, pawns(avg),
+                      )
+                  }
+                  val elapsed = (System.nanoTime() - t0) / 1e9
+                  book.save()
+
+                  val total = openings.size * s.examGames * 2
+                  if (!stop.get() && total > 0) {
+                      pool(progress, { sf, oe, _ ->
+                          while (!stop.get()) {
+                              val job = examNext.getAndIncrement()
+                              if (job >= total) break
+                              val arm = job % 2
+                              val game = (job / 2) / openings.size
+                              val slot = (job / 2) % openings.size
+                              exam[slot][arm][game] = examGame(sf, oe, slot, game, arm == 0)
+                              examDone.incrementAndGet()
+                          }
+                      }) { "Exam (testing what was learned): ${examDone.get()} / $total games" }
+                      book.save()
+                  }
+
+                  val bookLines = bookLines()
+                  val report = report(elapsed, known, bookLines)
+                  val kept = synchronized(games) { ArrayList(games) }
+                  return Results(report, csv(bookLines), kept, ArrayList(lines.values), bookLines, opp.name)
+              }
+
+              /** Runs the job on every worker, each with its own pair of engines. */
+              private fun pool(
+                  progress: (String) -> Unit,
+                  job: (UciEngine, UciEngine, Random) -> Unit,
+                  status: () -> String,
+              ) {
+                  val threads = (1..s.workers).map { id ->
+                      Thread({
+                          try {
+                              UciEngine(listOf(sfBin), "stockfish", env).use { sf ->
+                                  UciEngine(opp.command, "opponent", env).use { oe ->
+                                      sf.start(mapOf("Threads" to "1", "Hash" to "16"))
+                                      oe.start(opp.options)
+                                      job(sf, oe, Random())
+                                  }
+                              }
+                          } catch (e: Exception) {
+                              failure = e.toString()
+                          }
+                      }, "worker-$id").also { it.start() }
+                  }
+                  var last = 0L
+                  var lastSave = System.nanoTime()
+                  while (threads.any { it.isAlive }) {
+                      Thread.sleep(500)
+                      val now = System.nanoTime()
+                      if (now - last >= 2_000_000_000L) {
+                          last = now
+                          progress(status())
+                      }
+                      if (now - lastSave >= 60_000_000_000L) {
+                          lastSave = now
+                          book.save()
+                      }
+                  }
+              }
+
+              /** A board plus the move list the engines need. */
+              private class Game(start: List<String>) {
+                  var pos = Position.start()
+                  val moves = ArrayList<String>(64)
+                  private val sb = StringBuilder(384)
+
+                  init {
+                      for (m in start) play(m)
+                  }
+
+                  fun play(m: String) {
+                      val mv = Position.find(m, pos.legalMoves())
+                          ?: throw IllegalStateException("illegal move $m after: $sb")
+                      pos = pos.after(mv)
+                      if (sb.isNotEmpty()) sb.append(' ')
+                      sb.append(m)
+                      moves.add(m)
+                  }
+
+                  fun command(): String = if (sb.isEmpty()) "position startpos" else "position startpos moves $sb"
+              }
+
+              /** Stockfish experiments up to here. */
+              private fun learnPly(op: Opening) = max(2 * s.learnMoves, op.moves.size + 2)
+
+              /** The position gets judged here. */
+              private fun horizon(op: Opening) = max(2 * (s.learnMoves + s.followMoves), learnPly(op))
+
+              /** Final score if the game is over, else null. Positive is good for Stockfish. */
+              private fun finished(pos: Position, legal: List<Mv>, sfWhite: Boolean): Int? {
+                  if (legal.isNotEmpty()) return null
+                  if (!pos.inCheck(pos.white)) return 0
+                  return if (pos.white == sfWhite) -ADV_CAP else ADV_CAP
+              }
+
+              private fun playGame(sf: UciEngine, oe: UciEngine, idx: Int, slot: Int, rng: Random) {
+                  val op = openings[slot]
+                  val g = Game(op.moves)
+                  sf.newGame()
+                  oe.newGame()
+
+                  val path = ArrayList<Step>()
+                  var open: Step? = null      // Stockfish move still waiting for Maia's reply
+                  var inBook = true
+                  var value: Int? = null
+                  var end = "judged"
+
+                  while (value == null) {
+                      val legal = g.pos.legalMoves()
+                      val sfTurn = g.pos.white == op.sfWhite
+                      val over = finished(g.pos, legal, op.sfWhite)
+                      if (over != null) {
+                          value = over
+                          end = if (g.pos.inCheck(g.pos.white)) "checkmate" else "stalemate"
+                          val step = open
+                          if (step != null) step.reply = book.reply(step.edge, "end", "-")
+                      } else if (sfTurn && g.moves.size >= horizon(op)) {
+                          value = judge(sf, g.command(), positionKey(g.pos))
+                      } else if (sfTurn) {
+                          val key = positionKey(g.pos)
+                          var choice: Edge? = null
+                          if (inBook && g.moves.size < learnPly(op)) {
+                              var node = book.node(key)
+                              if (node == null) {
+                                  // one new position per game; after it, just play the best move
+                                  node = book.add(key, expand(sf, g.command(), s.judgeNodes))
+                                  inBook = false
+                              } else if (book.claimDeepen(node)) {
+                                  book.merge(node, expand(sf, g.command(), s.judgeNodes * 4).edges)
+                              }
+                              if (node.edges.isNotEmpty()) {
+                                  choice = book.select(node, s.curiosity.toDouble())
+                                  val step = Step(node, choice)
+                                  path.add(step)
+                                  open = step
+                              }
+                          }
+                          g.play(choice?.move ?: quickMove(sf, g.command(), key))
+                          if (choice != null) choice.oppKey = positionKey(g.pos)
+                      } else {
+                          val odds = book.odds(replies(oe, g.command(), positionKey(g.pos), legal))
+                          val step = open
+                          if (step != null) {
+                              val move = book.chooseReply(step.edge, odds)
+                              g.play(move)
+                              step.reply = book.reply(step.edge, move, positionKey(g.pos))
+                              open = null
+                          } else {
+                              g.play(sample(odds, rng))
+                          }
+                      }
+                  }
+
+                  val cp = value ?: 0
+                  book.backup(path, cp.toDouble())
+                  val record = GameRecord(idx + 1, op, g.moves, cp, end)
+                  synchronized(games) {
+                      if (games.size < MAX_GAMES_KEPT) games.add(record)
+                      history[slot].add(cp)
+                  }
+                  val lineMoves = ArrayList(g.moves.subList(0, min(g.moves.size, learnPly(op))))
+                  val lineKey = "$slot " + lineMoves.joinToString(" ")
+                  lines.computeIfAbsent(lineKey) { Line(op, lineMoves) }.add(cp.toDouble(), record)
+              }
+
+              /**
+               * A test game that changes nothing in the memory. Both arms face the same dice for Maia's
+               * replies; the only difference is whether Stockfish may use what was learned.
+               */
+              private fun examGame(sf: UciEngine, oe: UciEngine, slot: Int, game: Int, useBook: Boolean): Int {
+                  val op = openings[slot]
+                  val g = Game(op.moves)
+                  val rng = Random(slot * 100_003L + game)
+                  sf.newGame()
+                  oe.newGame()
+                  while (true) {
+                      val legal = g.pos.legalMoves()
+                      finished(g.pos, legal, op.sfWhite)?.let { return it }
+                      val key = positionKey(g.pos)
+                      if (g.pos.white == op.sfWhite) {
+                          if (g.moves.size >= horizon(op)) return judge(sf, g.command(), key)
+                          val move = if (g.moves.size < learnPly(op)) {
+                              val learned = if (!useBook) null else
+                                  book.node(key)?.let { n -> book.ranked(n).firstOrNull { it.first.n >= 3 }?.first?.move }
+                              learned ?: solidMove(sf, g.command(), key)
+                          } else {
+                              quickMove(sf, g.command(), key)
+                          }
+                          g.play(move)
+                      } else {
+                          g.play(sample(book.odds(replies(oe, g.command(), key, legal)), rng))
+                      }
+                  }
+              }
+
+              private fun sample(odds: List<Pair<String, Double>>, rng: Random): String {
+                  var r = rng.nextDouble()
+                  for ((move, p) in odds) {
+                      r -= p
+                      if (r <= 0.0) return move
+                  }
+                  return odds[0].first
+              }
+
+              /** What plain Stockfish would play, searched as deeply as the book's candidates. */
+              private fun solidMove(sf: UciEngine, position: String, key: String): String {
+                  solid[key]?.let { return it }
+                  sf.setMultiPv(1)
+                  val best = sf.search(position, "go nodes ${s.judgeNodes}").best
+                  solid[key] = best
+                  return best
+              }
+
+              /** Asks Stockfish for its candidate moves. */
+              private fun expand(sf: UciEngine, position: String, nodes: Int): Node {
+                  sf.setMultiPv(s.multiPv)
+                  val r = sf.search(position, "go nodes $nodes")
+                  val best = r.candidates.maxOfOrNull { it.cp } ?: 0
+                  val edges = r.candidates
+                      .filter { it.cp >= best - s.maxLoss }
+                      .sortedByDescending { it.cp }
+                      .map { Edge(it.move, it.cp.coerceIn(-ADV_CAP, ADV_CAP)) }
+                  return Node(if (edges.isEmpty()) listOf(Edge(r.best, 0)) else edges)
+              }
+
+              /** The deeper search that scores the final position. Stockfish is to move, so + is good for it. */
+              private fun judge(sf: UciEngine, position: String, key: String): Int {
+                  judged[key]?.let { return it }
+                  sf.setMultiPv(1)
+                  val cp = (sf.search(position, "go nodes ${s.judgeNodes}").candidates.firstOrNull()?.cp ?: 0)
+                      .coerceIn(-ADV_CAP, ADV_CAP)
+                  judged[key] = cp
+                  return cp
+              }
+
+              private fun quickMove(sf: UciEngine, position: String, key: String): String {
+                  quick[key]?.let { return it }
+                  sf.setMultiPv(1)
+                  val best = sf.search(position, "go nodes ${s.sfNodes}").best
+                  quick[key] = best
+                  return best
+              }
+
+              /** The moves Maia thinks a human would play here, most likely first. */
+              private fun replies(oe: UciEngine, position: String, key: String, legal: List<Mv>): List<Pair<String, Double>> {
+                  if (!opp.hasPolicy) {
+                      val best = oe.search(position, opp.go).best
+                      val only = listOf(Pair(best, 1.0))
+                      book.policy[key] = only
+                      return only
+                  }
+                  book.policy[key]?.let { return it }
+                  val raw = oe.policy(position, opp.go)
+                  val ok = legal.mapTo(HashSet()) { it.uci() }
+                  val found = ArrayList<Pair<String, Double>>()
+                  for ((m, p) in raw.second) {
+                      val u = if (m in ok) m else CASTLE_ALIAS[m]
+                      if (u != null && u in ok) found.add(Pair(u, p))
+                  }
+                  found.sortByDescending { it.second }
+                  val moves = if (found.isEmpty()) listOf(Pair(raw.first, 1.0)) else found
+                  book.policy[key] = moves
+                  return moves
+              }
+
+              // ------------------------------------------------------------------ what was learned
+
+              /** Follows the most trusted Stockfish moves against Maia's most likely replies. */
+              private fun walk(op: Opening, forced: String?, firstChoice: Int): Line? {
+                  var pos = Position.start()
+                  val moves = ArrayList<String>()
+
+                  fun apply(m: String): Boolean {
+                      val mv = Position.find(m, pos.legalMoves()) ?: return false
+                      pos = pos.after(mv)
+                      moves.add(m)
+                      return true
+                  }
+
+                  for (m in op.moves) apply(m)
+                  if (forced != null && !apply(forced)) return null
+
+                  var first: Pair<Edge, Double>? = null
+                  while (moves.size < learnPly(op)) {
+                      val move = if (pos.white == op.sfWhite) {
+                          val node = book.node(positionKey(pos)) ?: break
+                          val pick = book.ranked(node).getOrNull(if (first == null) firstChoice else 0) ?: break
+                          if (first == null) first = pick
+                          pick.first.move
+                      } else {
+                          book.policy[positionKey(pos)]?.firstOrNull()?.first ?: break
+                      }
+                      if (!apply(move)) break
+                  }
+                  val (edge, value) = first ?: return null
+                  val out = Line(op, moves)
+                  out.games = edge.n
+                  out.sum = value * edge.n
+                  return out
+              }
+
+              /** Stockfish to move: its top 3 choices. Maia to move: the best answer to its top 3 replies. */
+              private fun bookLines(): List<Line> {
+                  val out = ArrayList<Line>()
+                  for (op in openings) {
+                      var pos = Position.start()
+                      for (m in op.moves) pos = pos.after(Position.find(m, pos.legalMoves()) ?: break)
+                      if (pos.white == op.sfWhite) {
+                          for (i in 0 until 3) walk(op, null, i)?.let { out.add(it) }
+                      } else {
+                          val replies = book.policy[positionKey(pos)] ?: emptyList()
+                          for ((m, p) in replies.take(3)) if (p >= 0.1) walk(op, m, 0)?.let { out.add(it) }
+                      }
+                  }
+                  return out
+              }
+
+              private fun average(slot: Int): Double {
+                  val h = synchronized(games) { ArrayList(history[slot]) }
+                  return if (h.isEmpty()) 0.0 else h.average()
+              }
+
+              private class Verdict(val learned: Double, val plain: Double, val diff: Double, val margin: Double, val games: Int)
+
+              /** Paired comparison of the two exam arms, with a 95% error margin. */
+              private fun verdict(slot: Int): Verdict? {
+                  val pairs = (0 until s.examGames).mapNotNull { i ->
+                      val a = exam[slot][0][i]
+                      val b = exam[slot][1][i]
+                      if (a == null || b == null) null else Pair(a, b)
+                  }
+                  if (pairs.size < 2) return null
+                  val diffs = pairs.map { (a, b) -> (a - b).toDouble() }
+                  val mean = diffs.average()
+                  val variance = diffs.sumOf { (it - mean) * (it - mean) } / (diffs.size - 1)
+                  return Verdict(
+                      pairs.map { it.first }.average(), pairs.map { it.second }.average(),
+                      mean, 1.96 * sqrt(variance / diffs.size), diffs.size,
+                  )
+              }
+
+              private fun report(elapsed: Double, known: Int, bookLines: List<Line>): String {
+                  val d = done.get()
+                  val sb = StringBuilder()
+                  sb.append("Opponent: ${opp.label}\n")
+                  sb.append(String.format(Locale.US, "%d games in %.1fs (%.1f games/s)\n", d, elapsed, d / max(elapsed, 0.001)))
+                  sb.append("Positions learned: ${book.size()} (had $known before this run)\n")
+                  failure?.let { sb.append("Worker error: $it\n") }
+                  if (opp.hasPolicy && d > 0 && book.policy.values.none { it.size > 1 }) {
+                      sb.append("Warning: could not read Maia's move probabilities, it only played its top move.\n")
+                  }
+                  sb.append("\nAdvantage in pawns (+ is good for Stockfish)\n")
+                  sb.append(String.format("%-20s %5s %6s\n", "Training", "games", "avg"))
+                  for (i in openings.indices.sortedByDescending { average(it) }) {
+                      sb.append(String.format("%-20s %5d %6s\n", openings[i].name.take(20), history[i].size, pawns(average(i))))
+                  }
+                  if (openings.indices.any { verdict(it) != null }) {
+                      sb.append("\nEXAM: learned book vs plain Stockfish, same Maia dice\n")
+                      for (i in openings.indices) {
+                          val v = verdict(i) ?: continue
+                          val word = when {
+                              v.diff > v.margin -> "BETTER"
+                              v.diff < -v.margin -> "WORSE"
+                              else -> "not proven yet"
+                          }
+                          sb.append("\n${openings[i].name} (${v.games} games each)\n")
+                          sb.append("  learned ${pawns(v.learned)}  plain ${pawns(v.plain)}\n")
+                          sb.append(String.format(Locale.US, "  gain %s +/- %.2f: %s\n", pawns(v.diff), v.margin / 100.0, word))
+                      }
+                  }
+                  val best = bookLines.groupBy { it.opening }.mapNotNull { (_, l) -> l.maxByOrNull { it.average() } }
+                  if (best.isNotEmpty()) {
+                      sb.append("\nBest learned line per opening:\n")
+                      for (l in best) {
+                          sb.append("\n${l.opening.name}  ${pawns(l.average())} (${l.games} games)\n")
+                          sb.append(Pgn.inline(replay(l.moves).san)).append('\n')
+                      }
+                  }
+                  return sb.toString()
+              }
+
+              private fun csv(bookLines: List<Line>): String {
+                  val sb = StringBuilder(
+                      "opening,stockfish_color,games,train_avg,exam_learned,exam_plain,exam_gain,exam_margin,best_line,best_line_advantage\n")
+                  for (i in openings.indices) {
+                      val op = openings[i]
+                      val v = verdict(i)
+                      val best = bookLines.filter { it.opening === op }.maxByOrNull { it.average() }
+                      val line = if (best == null) "" else Pgn.inline(replay(best.moves).san)
+                      val lineCp = if (best == null) "" else pawns(best.average())
+                      val test = if (v == null) ",,," else
+                          "${pawns(v.learned)},${pawns(v.plain)},${pawns(v.diff)},${String.format(Locale.US, "%.2f", v.margin / 100.0)}"
+                      sb.append("\"${op.name.replace("\"", "'")}\",${if (op.sfWhite) "white" else "black"},${history[i].size},")
+                      sb.append("${pawns(average(i))},$test,\"$line\",$lineCp\n")
+                  }
+                  return sb.toString()
+              }
+          }
+          EOF_6
+          cat > app/src/main/java/com/openinglab/MainActivity.kt <<'EOF_7'
+          package com.openinglab
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.MediaStore
+          import android.text.InputType
+          import android.text.Spanned
+          import android.text.SpannableStringBuilder
+          import android.text.TextPaint
+          import android.text.method.LinkMovementMethod
+          import android.text.style.BackgroundColorSpan
+          import android.text.style.ClickableSpan
+          import android.text.style.ForegroundColorSpan
+          import android.text.style.RelativeSizeSpan
+          import android.text.style.StyleSpan
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.BaseAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          const val DEFAULT_OPENINGS = """# name | white/black/both (Stockfish) | moves (d4 or d2d4)
+          Queen's Gambit (base) | white | d2d4 d7d5 c2c4
+          QGA - accepted | white | d2d4 d7d5 c2c4 d5c4
+          QGD - declined | white | d2d4 d7d5 c2c4 e7e6
+          Slav - declined | white | d2d4 d7d5 c2c4 c7c6
+          Albin counter gambit | white | d2d4 d7d5 c2c4 e7e5"""
+
+          private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+          private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+          class MainActivity : Activity() {
+              private val stopFlag = AtomicBoolean(false)
+              @Volatile private var running = false
+              private val ui = Handler(Looper.getMainLooper())
+              private lateinit var prefs: SharedPreferences
+
+              private var results: Results? = null
+
+              // tabs
+              private val pages = ArrayList<View>()
+              private val tabs = ArrayList<Button>()
+
+              // run page
+              private val fields = LinkedHashMap<String, EditText>()
+              private lateinit var openingsBox: EditText
+              private lateinit var runButton: Button
+              private lateinit var output: TextView
+              private lateinit var saveGamesButton: Button
+              private lateinit var saveLinesButton: Button
+              private lateinit var saveCsvButton: Button
+
+              // openings (lines) page
+              private lateinit var linesSummary: TextView
+              private lateinit var linesList: ListView
+              private val linesAdapter = LineAdapter()
+              private var shownLines: List<Line> = emptyList()
+              private var sortMode = 0
+
+              // board page
+              private lateinit var boardView: BoardView
+              private lateinit var boardTitle: TextView
+              private lateinit var boardStatus: TextView
+              private lateinit var moveText: TextView
+              private lateinit var playButton: Button
+              private var rep: Replay = replay(emptyList())
+              private var ply = 0
+              private var lineLen = 0
+              private var viewResult = "*"
+              private var viewPgn = ""
+              private var viewFile = "opening-lab.pgn"
+              private var playing = false
+              private val tick = object : Runnable {
+                  override fun run() {
+                      if (!playing) return
+                      if (ply < rep.moves.size) {
+                          goTo(ply + 1)
+                          ui.postDelayed(this, 700)
+                      } else {
+                          setPlaying(false)
+                      }
+                  }
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  prefs = getSharedPreferences("lab", Context.MODE_PRIVATE)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(0, dp(24), 0, 0)
+
+                  val tabBar = LinearLayout(this)
+                  tabBar.orientation = LinearLayout.HORIZONTAL
+                  val names = listOf("Run", "Openings", "Board")
+                  for ((i, n) in names.withIndex()) {
+                      val b = Button(this, null, android.R.attr.borderlessButtonStyle)
+                      b.text = n
+                      b.isAllCaps = false
+                      b.setOnClickListener { selectTab(i) }
+                      tabs.add(b)
+                      tabBar.addView(b, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  }
+                  root.addView(tabBar, LinearLayout.LayoutParams(MATCH, WRAP))
+
+                  val content = FrameLayout(this)
+                  pages.add(buildRunPage())
+                  pages.add(buildLinesPage())
+                  pages.add(buildBoardPage())
+                  for (p in pages) content.addView(p, FrameLayout.LayoutParams(MATCH, MATCH))
+                  root.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+                  setContentView(root)
+                  showEmptyBoard()
+                  selectTab(0)
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  playing = false
+                  ui.removeCallbacksAndMessages(null)
+                  stopFlag.set(true)
+              }
+
+              private fun selectTab(i: Int) {
+                  for ((k, p) in pages.withIndex()) p.visibility = if (k == i) View.VISIBLE else View.GONE
+                  for ((k, t) in tabs.withIndex()) {
+                      t.alpha = if (k == i) 1f else 0.5f
+                      t.setTypeface(null, if (k == i) Typeface.BOLD else Typeface.NORMAL)
+                  }
+                  if (i != 2) setPlaying(false)
+              }
+
+              private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+
+              private fun smallButton(text: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.isAllCaps = false
+                  b.textSize = 13f
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun buttonRow(vararg views: View): LinearLayout {
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.HORIZONTAL
+                  for (v in views) r.addView(v, LinearLayout.LayoutParams(0, WRAP, 1f))
+                  return r
+              }
+
+              // ------------------------------------------------------------------ Run page
+
+              private fun addField(parent: LinearLayout, key: String, label: String, def: String) {
+                  val t = TextView(this)
+                  t.text = label
+                  parent.addView(t)
+                  val e = EditText(this)
+                  e.setText(prefs.getString(key, def))
+                  e.inputType = InputType.TYPE_CLASS_NUMBER
+                  e.setSingleLine()
+                  fields[key] = e
+                  parent.addView(e)
+              }
+
+              private fun intOf(key: String, def: Int): Int = fields[key]?.text?.toString()?.trim()?.toIntOrNull() ?: def
+
+              private fun buildRunPage(): View {
+                  val pad = dp(16)
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(pad, pad / 2, pad, pad)
+
+                  val head = TextView(this)
+                  head.text = "Openings (name | white/black | UCI moves)"
+                  col.addView(head)
+
+                  openingsBox = EditText(this)
+                  openingsBox.setText(prefs.getString("openings", DEFAULT_OPENINGS))
+                  openingsBox.minLines = 6
+                  openingsBox.gravity = Gravity.TOP or Gravity.START
+                  openingsBox.typeface = Typeface.MONOSPACE
+                  openingsBox.textSize = 12f
+                  openingsBox.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                      InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                  col.addView(openingsBox)
+
+                  addField(col, "games", "Games", "2000")
+                  addField(col, "seconds", "Time limit (seconds, 0 = none)", "300")
+                  addField(col, "workers", "Parallel workers", minOf(4, Runtime.getRuntime().availableProcessors()).toString())
+                  addField(col, "nodes", "Stockfish nodes per normal move", "1000")
+                  addField(col, "judge", "Judge nodes (scores positions, higher = more accurate, slower)", "20000")
+                  addField(col, "learn", "Learn openings up to move", "10")
+                  addField(col, "follow", "Extra moves before judging (does the advantage hold?)", "4")
+                  addField(col, "multipv", "Candidate moves per position (1-8)", "4")
+                  addField(col, "maxloss", "Skip candidates this much worse than best (cp)", "60")
+                  addField(col, "curiosity", "Curiosity (cp, higher = tries more alternatives)", "100")
+                  addField(col, "variety", "Maia variety % (0 = always its top move, 100 = human-like)", "100")
+                  addField(col, "exam", "Exam games per opening after learning (0 = off)", "40")
+
+                  runButton = Button(this)
+                  runButton.text = "Run"
+                  runButton.setOnClickListener { onRunClicked() }
+                  col.addView(runButton)
+
+                  saveGamesButton = smallButton("Save all games PGN") {
+                      val r = results
+                      if (r != null) exportAsync("opening-lab-games-${stamp()}.pgn", "application/x-chess-pgn") { Export.gamesPgn(r) }
+                  }
+                  saveLinesButton = smallButton("Save openings PGN") {
+                      val r = results
+                      if (r != null) exportAsync("opening-lab-openings-${stamp()}.pgn", "application/x-chess-pgn") { Export.linesPgn(r) }
+                  }
+                  saveCsvButton = smallButton("Save CSV") {
+                      val r = results
+                      if (r != null) exportAsync("opening-lab-results-${stamp()}.csv", "text/csv") { r.csv }
+                  }
+                  saveGamesButton.isEnabled = false
+                  saveLinesButton.isEnabled = false
+                  saveCsvButton.isEnabled = false
+                  col.addView(buttonRow(saveGamesButton, saveLinesButton, saveCsvButton))
+                  col.addView(smallButton("Reset memory") { confirmReset() })
+
+                  output = TextView(this)
+                  output.typeface = Typeface.MONOSPACE
+                  output.textSize = 11f
+                  output.setTextIsSelectable(true)
+                  col.addView(output)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(col)
+                  return scroll
+              }
+
+              private fun onRunClicked() {
+                  if (running) {
+                      stopFlag.set(true)
+                      return
+                  }
+                  val openings = try {
+                      parseOpenings(openingsBox.text.toString())
+                  } catch (e: Exception) {
+                      output.text = "Openings error: ${e.message}"
+                      return
+                  }
+                  val settings = Settings(
+                      games = intOf("games", 2000).coerceAtLeast(1),
+                      seconds = intOf("seconds", 300).coerceAtLeast(0),
+                      workers = intOf("workers", 2).coerceIn(1, 16),
+                      sfNodes = intOf("nodes", 1000).coerceAtLeast(1),
+                      judgeNodes = intOf("judge", 20000).coerceAtLeast(100),
+                      learnMoves = intOf("learn", 10).coerceIn(1, 30),
+                      followMoves = intOf("follow", 4).coerceIn(0, 30),
+                      multiPv = intOf("multipv", 4).coerceIn(1, 8),
+                      maxLoss = intOf("maxloss", 60).coerceAtLeast(0),
+                      curiosity = intOf("curiosity", 100).coerceAtLeast(0),
+                      variety = intOf("variety", 100).coerceIn(0, 300),
+                      examGames = intOf("exam", 40).coerceIn(0, 1000),
+                  )
+                  val editor = prefs.edit()
+                  editor.putString("openings", openingsBox.text.toString())
+                  for ((k, e) in fields) editor.putString(k, e.text.toString())
+                  editor.apply()
+
+                  running = true
+                  stopFlag.set(false)
+                  runButton.text = "Stop"
+                  output.text = "Starting..."
+                  Thread {
+                      var res: Results? = null
+                      var err: String? = null
+                      try {
+                          res = runBatch(settings, openings) { msg -> runOnUiThread { output.text = msg } }
+                      } catch (e: Throwable) {
+                          err = "Error: $e"
+                      }
+                      val r = res
+                      val e = err
+                      runOnUiThread { finishRun(r, e) }
+                  }.start()
+              }
+
+              private fun finishRun(r: Results?, err: String?) {
+                  running = false
+                  runButton.text = "Run"
+                  if (r == null) {
+                      output.text = err ?: "Error"
+                      return
+                  }
+                  results = r
+                  output.text = r.report
+                  saveGamesButton.isEnabled = true
+                  saveLinesButton.isEnabled = true
+                  saveCsvButton.isEnabled = true
+                  refreshLines()
+              }
+
+              private fun confirmReset() {
+                  if (running) {
+                      toast("Stop the run first")
+                      return
+                  }
+                  AlertDialog.Builder(this)
+                      .setMessage("Forget everything learned so far?")
+                      .setPositiveButton("Forget") { _, _ ->
+                          filesDir.listFiles()?.filter { it.name.startsWith("book") }?.forEach { it.delete() }
+                          toast("Memory cleared")
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .show()
+              }
+
+              /** Copies the Maia weights next to the app and returns the file, or null plus the reason. */
+              private fun prepareWeights(libDir: File): Pair<File?, String> {
+                  val dest = File(filesDir, "maia.pb.gz")
+                  val why = StringBuilder()
+                  try {
+                      dest.delete()
+                      assets.open("maia.bin").use { input -> dest.outputStream().use { input.copyTo(it) } }
+                      if (dest.length() > 0L) return Pair(dest, "")
+                  } catch (e: Exception) {
+                      why.append("asset maia.bin: ").append(e.toString()).append(" (assets: ")
+                          .append(assets.list("")?.toList()).append("); ")
+                  }
+                  val packed = File(libDir, "libmaia.so")
+                  if (packed.exists() && packed.length() > 0L) return Pair(packed, "")
+                  why.append("no libmaia.so in ").append(libDir.path)
+                  return Pair(null, why.toString())
+              }
+
+              private fun runBatch(settings: Settings, openings: List<Opening>, progress: (String) -> Unit): Results {
+                  val libDir = File(applicationInfo.nativeLibraryDir)
+                  val sf = File(libDir, "libstockfish.so")
+                  if (!sf.exists()) {
+                      throw IllegalStateException("Stockfish binary missing. Files in ${libDir.path}: ${libDir.list()?.toList()}")
+                  }
+                  val env = mapOf("LD_LIBRARY_PATH" to libDir.absolutePath)
+                  val lc0 = File(libDir, "liblc0.so")
+
+                  var weights: File? = null
+                  var weightsError = ""
+                  if (lc0.exists()) {
+                      val p = prepareWeights(libDir)
+                      weights = p.first
+                      weightsError = p.second
+                  }
+
+                  val opp: Opponent
+                  if (lc0.exists() && weights != null) {
+                      opp = Opponent(
+                          command = listOf(lc0.absolutePath, "--weights=${weights.absolutePath}", "--threads=1"),
+                          options = mapOf("VerboseMoveStats" to "true", "PolicyTemperature" to "1.0"),
+                          go = "go nodes 1",
+                          label = "Maia 1100 (via Lc0)",
+                          name = "Maia 1100",
+                          hasPolicy = true,
+                      )
+                  } else {
+                      val reason = if (lc0.exists()) "Maia weights could not be loaded: $weightsError" else "Lc0 was not built into this APK"
+                      opp = Opponent(
+                          command = listOf(sf.absolutePath),
+                          options = mapOf("Threads" to "1", "Hash" to "16", "UCI_LimitStrength" to "true", "UCI_Elo" to "1350"),
+                          go = "go nodes 300",
+                          label = "Stockfish limited to ~1350 Elo ($reason)",
+                          name = "Stockfish 1350",
+                          hasPolicy = false,
+                      )
+                  }
+
+                  // scores are only comparable between runs that judge the same way against the same opponent
+                  val judging = "${opp.name}|${settings.judgeNodes}|${settings.learnMoves}|${settings.followMoves}|${settings.variety}"
+                  val book = Book(File(filesDir, "book2-${Integer.toHexString(judging.hashCode())}.txt"), settings.variety)
+                  val runner = Runner(settings, env, sf.absolutePath, opp, openings, stopFlag, book)
+                  val res = runner.run(progress)
+                  val csvFile = File(getExternalFilesDir(null) ?: filesDir, "results.csv")
+                  csvFile.writeText(res.csv)
+                  return Results(res.report + "\nCSV saved to ${csvFile.absolutePath}", res.csv, res.games, res.lines, res.book, res.oppName)
+              }
+
+              // ------------------------------------------------------------------ Saving / sharing
+
+              private fun stamp(): String = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+
+              private fun saveText(name: String, mime: String, text: String): String {
+                  return try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          val values = ContentValues()
+                          values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                          values.put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                          values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                          val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                              ?: throw IllegalStateException("could not create the file")
+                          val out = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("could not open the file")
+                          out.use { it.write(text.toByteArray(Charsets.UTF_8)) }
+                          "Saved to Downloads/$name"
+                      } else {
+                          val f = File(getExternalFilesDir(null) ?: filesDir, name)
+                          f.writeText(text)
+                          "Saved to ${f.absolutePath}"
+                      }
+                  } catch (e: Exception) {
+                      "Save failed: $e"
+                  }
+              }
+
+              /** Builds the text on a worker thread (PGN needs a full replay of every game), then saves it. */
+              private fun exportAsync(name: String, mime: String, build: () -> String) {
+                  toast("Building $name ...")
+                  Thread {
+                      val msg = try {
+                          val text = build()
+                          if (text.isEmpty()) "Nothing to save yet" else saveText(name, mime, text)
+                      } catch (e: Throwable) {
+                          "Export failed: $e"
+                      }
+                      runOnUiThread { toast(msg) }
+                  }.start()
+              }
+
+              // ------------------------------------------------------------------ Openings page
+
+              private fun buildLinesPage(): View {
+                  val pad = dp(12)
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+
+                  linesSummary = TextView(this)
+                  linesSummary.setPadding(pad, pad / 2, pad, pad / 2)
+                  linesSummary.text = "Run a batch first. The learned lines show up here."
+                  col.addView(linesSummary)
+
+                  col.addView(buttonRow(
+                      smallButton("Learned") { sortMode = 0; refreshLines() },
+                      smallButton("Best") { sortMode = 1; refreshLines() },
+                      smallButton("Worst") { sortMode = 2; refreshLines() },
+                      smallButton("Played") { sortMode = 3; refreshLines() },
+                  ))
+
+                  linesList = ListView(this)
+                  linesList.adapter = linesAdapter
+                  linesList.setOnItemClickListener { _, _, position, _ ->
+                      if (position in shownLines.indices) openLine(shownLines[position])
+                  }
+                  col.addView(linesList, LinearLayout.LayoutParams(MATCH, 0, 1f))
+                  return col
+              }
+
+              private fun refreshLines() {
+                  val r = results ?: return
+                  shownLines = when (sortMode) {
+                      1 -> r.lines.sortedByDescending { it.ranked() }
+                      2 -> r.lines.sortedBy { it.ranked() }
+                      3 -> r.lines.sortedByDescending { it.games }
+                      else -> r.book.sortedByDescending { it.average() }
+                  }
+                  val order = when (sortMode) {
+                      1 -> "Single lines, biggest advantage first"
+                      2 -> "Single lines, smallest advantage first"
+                      3 -> "Single lines, most played first"
+                      else -> "The learned repertoire, biggest advantage first"
+                  }
+                  linesSummary.text = "$order (${shownLines.size}). Tap one to open it on the board."
+                  linesAdapter.notifyDataSetChanged()
+                  linesList.setSelection(0)
+              }
+
+              private fun lineText(l: Line): CharSequence {
+                  var san = l.sanText
+                  if (san == null) {
+                      san = Pgn.inline(replay(l.moves).san)
+                      l.sanText = san
+                  }
+                  val g = l.games
+                  val sub = "\n${l.opening.name}  ·  $g game${if (g == 1) "" else "s"}  ·  advantage ${pawns(l.average())}"
+                  val ss = SpannableStringBuilder(san)
+                  ss.setSpan(StyleSpan(Typeface.BOLD), 0, san.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  val start = ss.length
+                  ss.append(sub)
+                  ss.setSpan(ForegroundColorSpan(Color.GRAY), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  ss.setSpan(RelativeSizeSpan(0.85f), start, ss.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  return ss
+              }
+
+              private inner class LineAdapter : BaseAdapter() {
+                  override fun getCount(): Int = shownLines.size
+                  override fun getItem(position: Int): Any = shownLines[position]
+                  override fun getItemId(position: Int): Long = position.toLong()
+                  override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
+                      val tv: TextView
+                      if (convertView is TextView) {
+                          tv = convertView
+                      } else {
+                          tv = TextView(this@MainActivity)
+                          tv.setPadding(dp(12), dp(10), dp(12), dp(10))
+                          tv.textSize = 14f
+                      }
+                      tv.text = lineText(shownLines[position])
+                      return tv
+                  }
+              }
+
+              private fun openLine(l: Line) {
+                  val g = l.sample
+                  val oppName = results?.oppName ?: "Opponent"
+                  val title = "${l.opening.name}  ·  advantage ${pawns(l.average())} over ${l.games} game${if (l.games == 1) "" else "s"}"
+                  val side = "Stockfish: " + (if (l.opening.sfWhite) "White" else "Black")
+                  if (g == null) {
+                      // a learned line: step forward from the starting position of the opening
+                      show(l.moves, l.moves.size, l.opening.moves.size, "$title\n$side", "*",
+                          Export.linePgn(l, oppName), "opening-lab-line-${stamp()}.pgn")
+                  } else {
+                      show(g.moves, l.moves.size, l.moves.size,
+                          "$title\n$side  ·  this game ${pawns(g.cp.toDouble())} (${g.termination})\nBlue = opening, grey = how that game continued",
+                          g.result, Export.gamePgn(g, oppName), "opening-lab-game-${g.round}-${stamp()}.pgn")
+                  }
+                  selectTab(2)
+              }
+
+              // ------------------------------------------------------------------ Board page
+
+              private fun buildBoardPage(): View {
+                  val pad = dp(12)
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(pad, pad / 2, pad, pad)
+
+                  boardTitle = TextView(this)
+                  boardTitle.textSize = 14f
+                  boardTitle.setTypeface(null, Typeface.BOLD)
+                  col.addView(boardTitle)
+
+                  boardView = BoardView(this)
+                  val lp = LinearLayout.LayoutParams(MATCH, WRAP)
+                  lp.gravity = Gravity.CENTER_HORIZONTAL
+                  lp.topMargin = dp(6)
+                  lp.bottomMargin = dp(6)
+                  col.addView(boardView, lp)
+
+                  boardStatus = TextView(this)
+                  boardStatus.gravity = Gravity.CENTER_HORIZONTAL
+                  col.addView(boardStatus)
+
+                  col.addView(buttonRow(
+                      smallButton("|<") { goTo(0) },
+                      smallButton("<") { goTo(ply - 1) },
+                      smallButton(">") { goTo(ply + 1) },
+                      smallButton(">|") { goTo(rep.moves.size) },
+                  ))
+                  playButton = smallButton("Play") { setPlaying(!playing) }
+                  col.addView(buttonRow(
+                      smallButton("Flip") { boardView.flip() },
+                      playButton,
+                      smallButton("Copy PGN") { copyPgn() },
+                      smallButton("Share") { sharePgn() },
+                      smallButton("Save") { savePgn() },
+                  ))
+
+                  moveText = TextView(this)
+                  moveText.textSize = 16f
+                  moveText.setPadding(0, dp(8), 0, 0)
+                  moveText.movementMethod = LinkMovementMethod.getInstance()
+                  col.addView(moveText)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(col)
+                  return scroll
+              }
+
+              private fun showEmptyBoard() {
+                  rep = replay(emptyList())
+                  ply = 0
+                  lineLen = 0
+                  viewPgn = ""
+                  boardTitle.text = "Board"
+                  moveText.text = "Open a line from the Openings tab to see it here."
+                  boardView.setPosition(rep.positions[0], null)
+                  boardStatus.text = ""
+              }
+
+              private fun show(
+                  moves: List<String>, blue: Int, startAt: Int, title: String, result: String, pgn: String, file: String,
+              ) {
+                  setPlaying(false)
+                  rep = replay(moves)
+                  lineLen = blue
+                  viewResult = result
+                  viewPgn = pgn
+                  viewFile = file
+                  boardTitle.text = title
+                  goTo(minOf(startAt, rep.moves.size))
+              }
+
+              private fun goTo(n: Int) {
+                  if (rep.moves.isEmpty() && n != 0) return
+                  ply = n.coerceIn(0, rep.moves.size)
+                  boardView.setPosition(rep.positions[ply], if (ply > 0) rep.moves[ply - 1] else null)
+                  boardStatus.text = if (rep.moves.isEmpty()) "" else "Move $ply / ${rep.moves.size}"
+                  renderMoves()
+              }
+
+              private fun renderMoves() {
+                  if (rep.san.isEmpty()) return
+                  val blue = Color.rgb(0x1F, 0x4E, 0x9C)
+                  val sb = SpannableStringBuilder()
+                  for (i in rep.san.indices) {
+                      if (i % 2 == 0) sb.append("${i / 2 + 1}. ")
+                      val start = sb.length
+                      sb.append(rep.san[i])
+                      val end = sb.length
+                      val target = i + 1
+                      val colour = if (i < lineLen) blue else Color.DKGRAY
+                      sb.setSpan(object : ClickableSpan() {
+                          override fun onClick(widget: View) {
+                              goTo(target)
+                          }
+
+                          override fun updateDrawState(ds: TextPaint) {
+                              ds.color = colour
+                              ds.isUnderlineText = false
+                          }
+                      }, start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                      if (target == ply) {
+                          sb.setSpan(BackgroundColorSpan(Color.rgb(0xFF, 0xE0, 0x82)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                      }
+                      sb.append(' ')
+                  }
+                  sb.append(viewResult)
+                  moveText.text = sb
+              }
+
+              private fun setPlaying(on: Boolean) {
+                  playing = on
+                  ui.removeCallbacks(tick)
+                  if (::playButton.isInitialized) playButton.text = if (on) "Pause" else "Play"
+                  if (on) {
+                      if (ply >= rep.moves.size) goTo(0)
+                      ui.postDelayed(tick, 700)
+                  }
+              }
+
+              private fun copyPgn() {
+                  if (viewPgn.isEmpty()) {
+                      toast("Nothing to copy yet")
+                      return
+                  }
+                  val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  cm.setPrimaryClip(ClipData.newPlainText("PGN", viewPgn))
+                  toast("PGN copied")
+              }
+
+              private fun sharePgn() {
+                  if (viewPgn.isEmpty()) {
+                      toast("Nothing to share yet")
+                      return
+                  }
+                  val i = Intent(Intent.ACTION_SEND)
+                  i.type = "text/plain"
+                  i.putExtra(Intent.EXTRA_TEXT, viewPgn)
+                  startActivity(Intent.createChooser(i, "Share PGN"))
+              }
+
+              private fun savePgn() {
+                  if (viewPgn.isEmpty()) {
+                      toast("Nothing to save yet")
+                      return
+                  }
+                  toast(saveText(viewFile, "application/x-chess-pgn", viewPgn))
+              }
+          }
+          EOF_7
+          cat > app/src/main/java/com/openinglab/Chess.kt <<'EOF_N1'
+          package com.openinglab
+
+          import kotlin.math.abs
+
+          /** A move on the 0..63 board (a1 = 0, h1 = 7, a8 = 56). promo is 'Q','R','B','N' or ' '. */
+          class Mv(val from: Int, val to: Int, val promo: Char = ' ') {
+              fun uci(): String =
+                  sqName(from) + sqName(to) + (if (promo != ' ') promo.lowercaseChar().toString() else "")
+          }
+
+          fun sqName(i: Int): String = "" + ('a' + i % 8) + ('1' + i / 8)
+
+          fun sqIndex(s: String, at: Int = 0): Int = (s[at] - 'a') + (s[at + 1] - '1') * 8
+
+          private fun isWhitePiece(c: Char) = c in 'A'..'Z'
+
+          private val KNIGHT = arrayOf(
+              intArrayOf(1, 2), intArrayOf(2, 1), intArrayOf(-1, 2), intArrayOf(-2, 1),
+              intArrayOf(1, -2), intArrayOf(2, -1), intArrayOf(-1, -2), intArrayOf(-2, -1),
+          )
+          private val ORTH = arrayOf(intArrayOf(1, 0), intArrayOf(-1, 0), intArrayOf(0, 1), intArrayOf(0, -1))
+          private val DIAG = arrayOf(intArrayOf(1, 1), intArrayOf(1, -1), intArrayOf(-1, 1), intArrayOf(-1, -1))
+          private val ALL8 = ORTH + DIAG
+
+          /**
+           * Tiny self-contained chess position: legal move generation, UCI parsing and SAN output.
+           * Used only for display and PGN export, so it does not depend on any chess library.
+           * castle bits: 1 = white O-O, 2 = white O-O-O, 4 = black O-O, 8 = black O-O-O.
+           */
+          class Position(val b: CharArray, val white: Boolean, val castle: Int, val ep: Int) {
+
+              companion object {
+                  fun start(): Position {
+                      val b = CharArray(64) { ' ' }
+                      val back = "RNBQKBNR"
+                      for (f in 0 until 8) {
+                          b[f] = back[f]
+                          b[8 + f] = 'P'
+                          b[48 + f] = 'p'
+                          b[56 + f] = back[f].lowercaseChar()
+                      }
+                      return Position(b, true, 15, -1)
+                  }
+
+                  /** Minimal FEN reader (piece placement, side, castling, en passant). */
+                  fun fromFen(fen: String): Position {
+                      val p = fen.trim().split(Regex("\\s+"))
+                      val b = CharArray(64) { ' ' }
+                      var r = 7
+                      var f = 0
+                      for (ch in p[0]) {
+                          when {
+                              ch == '/' -> { r--; f = 0 }
+                              ch.isDigit() -> f += ch - '0'
+                              else -> { b[r * 8 + f] = ch; f++ }
+                          }
+                      }
+                      val white = p.getOrElse(1) { "w" } == "w"
+                      val cs = p.getOrElse(2) { "-" }
+                      var castle = 0
+                      if ('K' in cs) castle = castle or 1
+                      if ('Q' in cs) castle = castle or 2
+                      if ('k' in cs) castle = castle or 4
+                      if ('q' in cs) castle = castle or 8
+                      val eps = p.getOrElse(3) { "-" }
+                      val ep = if (eps.length == 2) sqIndex(eps) else -1
+                      return Position(b, white, castle, ep)
+                  }
+
+                  fun find(uci: String, legal: List<Mv>): Mv? {
+                      if (uci.length < 4) return null
+                      val from = sqIndex(uci, 0)
+                      val to = sqIndex(uci, 2)
+                      val promo = if (uci.length > 4) uci[4].uppercaseChar() else ' '
+                      return legal.firstOrNull { it.from == from && it.to == to && it.promo == promo }
+                  }
+              }
+
+              fun attacked(sq: Int, byWhite: Boolean): Boolean {
+                  val r = sq / 8
+                  val f = sq % 8
+                  val pr = if (byWhite) r - 1 else r + 1
+                  val pawn = if (byWhite) 'P' else 'p'
+                  if (pr in 0..7) {
+                      if (f > 0 && b[pr * 8 + f - 1] == pawn) return true
+                      if (f < 7 && b[pr * 8 + f + 1] == pawn) return true
+                  }
+                  val knight = if (byWhite) 'N' else 'n'
+                  for (k in KNIGHT) {
+                      val rr = r + k[0]
+                      val ff = f + k[1]
+                      if (rr in 0..7 && ff in 0..7 && b[rr * 8 + ff] == knight) return true
+                  }
+                  val king = if (byWhite) 'K' else 'k'
+                  for (d in ALL8) {
+                      val rr = r + d[0]
+                      val ff = f + d[1]
+                      if (rr in 0..7 && ff in 0..7 && b[rr * 8 + ff] == king) return true
+                  }
+                  val rook = if (byWhite) 'R' else 'r'
+                  val bishop = if (byWhite) 'B' else 'b'
+                  val queen = if (byWhite) 'Q' else 'q'
+                  for (d in ORTH) {
+                      var rr = r + d[0]
+                      var ff = f + d[1]
+                      while (rr in 0..7 && ff in 0..7) {
+                          val c = b[rr * 8 + ff]
+                          if (c != ' ') {
+                              if (c == rook || c == queen) return true
+                              break
+                          }
+                          rr += d[0]
+                          ff += d[1]
+                      }
+                  }
+                  for (d in DIAG) {
+                      var rr = r + d[0]
+                      var ff = f + d[1]
+                      while (rr in 0..7 && ff in 0..7) {
+                          val c = b[rr * 8 + ff]
+                          if (c != ' ') {
+                              if (c == bishop || c == queen) return true
+                              break
+                          }
+                          rr += d[0]
+                          ff += d[1]
+                      }
+                  }
+                  return false
+              }
+
+              fun inCheck(w: Boolean): Boolean {
+                  val k = b.indexOf(if (w) 'K' else 'k')
+                  return k >= 0 && attacked(k, !w)
+              }
+
+              private fun pseudo(): ArrayList<Mv> {
+                  val out = ArrayList<Mv>(48)
+                  for (i in 0 until 64) {
+                      val c = b[i]
+                      if (c == ' ' || isWhitePiece(c) != white) continue
+                      val r = i / 8
+                      val f = i % 8
+                      when (c.uppercaseChar()) {
+                          'P' -> {
+                              val dir = if (white) 1 else -1
+                              val startRank = if (white) 1 else 6
+                              val lastRank = if (white) 7 else 0
+                              val r1 = r + dir
+                              if (r1 !in 0..7) continue
+                              fun add(to: Int) {
+                                  if (to / 8 == lastRank) for (p in "QRBN") out.add(Mv(i, to, p)) else out.add(Mv(i, to))
+                              }
+                              if (b[r1 * 8 + f] == ' ') {
+                                  add(r1 * 8 + f)
+                                  if (r == startRank && b[(r + 2 * dir) * 8 + f] == ' ') out.add(Mv(i, (r + 2 * dir) * 8 + f))
+                              }
+                              for (df in intArrayOf(-1, 1)) {
+                                  val ff = f + df
+                                  if (ff !in 0..7) continue
+                                  val t = r1 * 8 + ff
+                                  val tc = b[t]
+                                  if (tc != ' ' && isWhitePiece(tc) != white) add(t)
+                                  else if (tc == ' ' && t == ep) out.add(Mv(i, t))
+                              }
+                          }
+                          'N' -> for (k in KNIGHT) step(out, i, r + k[0], f + k[1])
+                          'K' -> {
+                              for (d in ALL8) step(out, i, r + d[0], f + d[1])
+                              castling(out, i)
+                          }
+                          'R' -> slide(out, i, ORTH)
+                          'B' -> slide(out, i, DIAG)
+                          'Q' -> slide(out, i, ALL8)
+                      }
+                  }
+                  return out
+              }
+
+              private fun step(out: ArrayList<Mv>, from: Int, rr: Int, ff: Int) {
+                  if (rr !in 0..7 || ff !in 0..7) return
+                  val t = rr * 8 + ff
+                  val tc = b[t]
+                  if (tc == ' ' || isWhitePiece(tc) != white) out.add(Mv(from, t))
+              }
+
+              private fun slide(out: ArrayList<Mv>, from: Int, dirs: Array<IntArray>) {
+                  for (d in dirs) {
+                      var rr = from / 8 + d[0]
+                      var ff = from % 8 + d[1]
+                      while (rr in 0..7 && ff in 0..7) {
+                          val t = rr * 8 + ff
+                          val tc = b[t]
+                          if (tc == ' ') out.add(Mv(from, t))
+                          else {
+                              if (isWhitePiece(tc) != white) out.add(Mv(from, t))
+                              break
+                          }
+                          rr += d[0]
+                          ff += d[1]
+                      }
+                  }
+              }
+
+              private fun castling(out: ArrayList<Mv>, from: Int) {
+                  val base = if (white) 0 else 56
+                  if (from != base + 4) return
+                  val king = if (white) 'K' else 'k'
+                  val rook = if (white) 'R' else 'r'
+                  if (b[from] != king) return
+                  val ksBit = if (white) 1 else 4
+                  val qsBit = if (white) 2 else 8
+                  if (castle and (ksBit or qsBit) == 0) return
+                  if (attacked(from, !white)) return
+                  if (castle and ksBit != 0 && b[base + 7] == rook && b[base + 5] == ' ' && b[base + 6] == ' ' &&
+                      !attacked(base + 5, !white) && !attacked(base + 6, !white)
+                  ) out.add(Mv(from, base + 6))
+                  if (castle and qsBit != 0 && b[base] == rook && b[base + 1] == ' ' && b[base + 2] == ' ' && b[base + 3] == ' ' &&
+                      !attacked(base + 3, !white) && !attacked(base + 2, !white)
+                  ) out.add(Mv(from, base + 2))
+              }
+
+              fun after(m: Mv): Position {
+                  val nb = b.copyOf()
+                  val c = b[m.from]
+                  val up = c.uppercaseChar()
+                  var nep = -1
+                  var nc = castle
+                  nb[m.to] = c
+                  nb[m.from] = ' '
+                  if (up == 'P') {
+                      if (m.to == ep && m.from % 8 != m.to % 8) nb[m.to + (if (white) -8 else 8)] = ' '
+                      if (abs(m.to - m.from) == 16) nep = (m.from + m.to) / 2
+                      if (m.promo != ' ') nb[m.to] = if (white) m.promo.uppercaseChar() else m.promo.lowercaseChar()
+                  }
+                  if (up == 'K') {
+                      if (abs(m.to - m.from) == 2) {
+                          if (m.to > m.from) { nb[m.from + 1] = nb[m.from + 3]; nb[m.from + 3] = ' ' }
+                          else { nb[m.from - 1] = nb[m.from - 4]; nb[m.from - 4] = ' ' }
+                      }
+                      nc = nc and (if (white) 12 else 3)
+                  }
+                  for (sq in intArrayOf(m.from, m.to)) {
+                      when (sq) {
+                          0 -> nc = nc and 2.inv()
+                          7 -> nc = nc and 1.inv()
+                          56 -> nc = nc and 8.inv()
+                          63 -> nc = nc and 4.inv()
+                          4 -> nc = nc and 3.inv()
+                          60 -> nc = nc and 12.inv()
+                      }
+                  }
+                  return Position(nb, !white, nc, nep)
+              }
+
+              fun legalMoves(): List<Mv> = pseudo().filter { !after(it).inCheck(white) }
+
+              fun san(m: Mv, legal: List<Mv> = legalMoves()): String {
+                  val c = b[m.from]
+                  val up = c.uppercaseChar()
+                  val sb = StringBuilder()
+                  if (up == 'K' && abs(m.to - m.from) == 2) {
+                      sb.append(if (m.to > m.from) "O-O" else "O-O-O")
+                  } else {
+                      val capture = b[m.to] != ' ' || (up == 'P' && m.from % 8 != m.to % 8)
+                      if (up == 'P') {
+                          if (capture) sb.append('a' + m.from % 8)
+                      } else {
+                          sb.append(up)
+                          val others = legal.filter { it.to == m.to && it.from != m.from && b[it.from] == c }
+                          if (others.isNotEmpty()) {
+                              val sameFile = others.any { it.from % 8 == m.from % 8 }
+                              val sameRank = others.any { it.from / 8 == m.from / 8 }
+                              if (!sameFile) sb.append('a' + m.from % 8)
+                              else if (!sameRank) sb.append('1' + m.from / 8)
+                              else sb.append(sqName(m.from))
+                          }
+                      }
+                      if (capture) sb.append('x')
+                      sb.append(sqName(m.to))
+                      if (m.promo != ' ') sb.append('=').append(m.promo.uppercaseChar())
+                  }
+                  val n = after(m)
+                  if (n.inCheck(n.white)) sb.append(if (n.legalMoves().isEmpty()) '#' else '+')
+                  return sb.toString()
+              }
+          }
+
+          /** A game replayed from the start position: positions[i] is the board after i plies. */
+          class Replay(val positions: List<Position>, val san: List<String>, val moves: List<Mv>)
+
+          fun replay(uciMoves: List<String>): Replay {
+              var p = Position.start()
+              val positions = arrayListOf(p)
+              val san = ArrayList<String>()
+              val mvs = ArrayList<Mv>()
+              for (u in uciMoves) {
+                  val legal = p.legalMoves()
+                  val m = Position.find(u, legal) ?: break
+                  san.add(p.san(m, legal))
+                  mvs.add(m)
+                  p = p.after(m)
+                  positions.add(p)
+              }
+              return Replay(positions, san, mvs)
+          }
+
+          object Pgn {
+              private fun esc(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
+
+              /** "1. d4 d5 2. c4" on one line, no result. */
+              fun inline(san: List<String>): String {
+                  val sb = StringBuilder()
+                  for (i in san.indices) {
+                      if (i > 0) sb.append(' ')
+                      if (i % 2 == 0) sb.append("${i / 2 + 1}. ")
+                      sb.append(san[i])
+                  }
+                  return sb.toString()
+              }
+
+              /** Movetext wrapped at about 80 columns, with an optional { comment } before the result. */
+              fun movetext(san: List<String>, result: String, comment: String? = null): String {
+                  val tokens = ArrayList<String>()
+                  for (i in san.indices) {
+                      if (i % 2 == 0) tokens.add("${i / 2 + 1}.")
+                      tokens.add(san[i])
+                  }
+                  if (comment != null) tokens.add("{ " + comment.replace("}", ")") + " }")
+                  tokens.add(result)
+                  val sb = StringBuilder()
+                  var col = 0
+                  for (t in tokens) {
+                      if (col > 0 && col + 1 + t.length > 80) { sb.append('\n'); col = 0 }
+                      else if (col > 0) { sb.append(' '); col++ }
+                      sb.append(t)
+                      col += t.length
+                  }
+                  return sb.toString()
+              }
+
+              fun game(headers: List<Pair<String, String>>, uciMoves: List<String>, result: String, comment: String? = null): String {
+                  val sb = StringBuilder()
+                  for ((k, v) in headers) sb.append("[$k \"${esc(v)}\"]\n")
+                  sb.append("[Result \"$result\"]\n\n")
+                  sb.append(movetext(replay(uciMoves).san, result, comment))
+                  sb.append("\n\n")
+                  return sb.toString()
+              }
+          }
+          EOF_N1
+          cat > app/src/main/java/com/openinglab/Export.kt <<'EOF_N2'
+          package com.openinglab
+
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          /** PGN builders. These replay moves with the built-in chess core, so run them off the UI thread for big batches. */
+          object Export {
+              private fun today(): String = SimpleDateFormat("yyyy.MM.dd", Locale.US).format(Date())
+
+              private fun players(o: Opening, oppName: String): List<Pair<String, String>> = listOf(
+                  "White" to if (o.sfWhite) "Stockfish" else oppName,
+                  "Black" to if (o.sfWhite) oppName else "Stockfish",
+                  "Opening" to o.name,
+              )
+
+              fun gamePgn(g: GameRecord, oppName: String): String = Pgn.game(
+                  listOf("Event" to "Opening Lab", "Site" to "Android", "Date" to today(), "Round" to g.round.toString()) +
+                      players(g.opening, oppName),
+                  g.moves, g.result,
+                  "Stockfish advantage ${pawns(g.cp.toDouble())} (${g.termination})",
+              )
+
+              fun gamesPgn(r: Results): String {
+                  val sb = StringBuilder()
+                  for (g in r.games) sb.append(gamePgn(g, r.oppName))
+                  return sb.toString()
+              }
+
+              fun linePgn(l: Line, oppName: String): String = Pgn.game(
+                  listOf("Event" to "Opening Lab line", "Site" to "Android", "Date" to today()) + players(l.opening, oppName),
+                  l.moves, "*",
+                  "Stockfish advantage ${pawns(l.average())} over ${l.games} games",
+              )
+
+              /** The learned repertoire, best first. Imports straight into a Lichess study or a GUI. */
+              fun linesPgn(r: Results): String {
+                  val sb = StringBuilder()
+                  for (l in r.book.sortedByDescending { it.average() }) sb.append(linePgn(l, r.oppName))
+                  return sb.toString()
+              }
+          }
+          EOF_N2
+          cat > app/src/main/java/com/openinglab/BoardView.kt <<'EOF_N3'
+          package com.openinglab
+
+          import android.content.Context
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Typeface
+          import android.view.View
+
+          /**
+           * Chess board. It is always a square view and the cell size is a whole number of pixels,
+           * so every square is an exact square (no stretching), centred in whatever space it gets.
+           */
+          class BoardView(context: Context) : View(context) {
+              private var position: Position = Position.start()
+              private var lastMove: Mv? = null
+              var flipped = false
+                  private set
+
+              private val maxPx = (560 * resources.displayMetrics.density).toInt()
+
+              private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val piecePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+              private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+              private val lightColor = Color.rgb(0xF0, 0xD9, 0xB5)
+              private val darkColor = Color.rgb(0xB5, 0x88, 0x63)
+
+              init {
+                  piecePaint.textAlign = Paint.Align.CENTER
+                  piecePaint.typeface = Typeface.DEFAULT
+                  outlinePaint.textAlign = Paint.Align.CENTER
+                  outlinePaint.typeface = Typeface.DEFAULT
+                  outlinePaint.style = Paint.Style.STROKE
+                  labelPaint.typeface = Typeface.DEFAULT_BOLD
+              }
+
+              fun setPosition(p: Position, last: Mv?) {
+                  position = p
+                  lastMove = last
+                  invalidate()
+              }
+
+              fun flip() {
+                  flipped = !flipped
+                  invalidate()
+              }
+
+              override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                  val ws = MeasureSpec.getSize(widthMeasureSpec)
+                  val hs = MeasureSpec.getSize(heightMeasureSpec)
+                  val hm = MeasureSpec.getMode(heightMeasureSpec)
+                  var size = if (hm == MeasureSpec.UNSPECIFIED || hs == 0) ws else minOf(ws, hs)
+                  size = minOf(size, maxPx)
+                  setMeasuredDimension(size, size)
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val cell = minOf(width, height) / 8
+                  if (cell <= 0) return
+                  val cf = cell.toFloat()
+                  val ox = (width - cell * 8) / 2
+                  val oy = (height - cell * 8) / 2
+
+                  piecePaint.textSize = cf * 0.82f
+                  outlinePaint.textSize = cf * 0.82f
+                  outlinePaint.strokeWidth = cf * 0.05f
+                  labelPaint.textSize = cf * 0.18f
+                  val fm = piecePaint.fontMetrics
+                  val dy = cf / 2f - (fm.ascent + fm.descent) / 2f
+
+                  val last = lastMove
+                  val whiteToMove = position.white
+                  val checkedKing = if (position.inCheck(whiteToMove)) position.b.indexOf(if (whiteToMove) 'K' else 'k') else -1
+
+                  for (row in 0 until 8) {
+                      for (col in 0 until 8) {
+                          val file = if (flipped) 7 - col else col
+                          val rank = if (flipped) row else 7 - row
+                          val sq = rank * 8 + file
+                          val left = (ox + col * cell).toFloat()
+                          val top = (oy + row * cell).toFloat()
+                          val dark = (file + rank) % 2 == 0
+
+                          fillPaint.color = if (dark) darkColor else lightColor
+                          canvas.drawRect(left, top, left + cf, top + cf, fillPaint)
+
+                          if (last != null && (sq == last.from || sq == last.to)) {
+                              fillPaint.color = Color.argb(140, 0xF6, 0xF6, 0x69)
+                              canvas.drawRect(left, top, left + cf, top + cf, fillPaint)
+                          }
+                          if (sq == checkedKing) {
+                              fillPaint.color = Color.argb(150, 0xE5, 0x39, 0x35)
+                              canvas.drawRect(left, top, left + cf, top + cf, fillPaint)
+                          }
+
+                          labelPaint.color = if (dark) lightColor else darkColor
+                          if (col == 0) {
+                              labelPaint.textAlign = Paint.Align.LEFT
+                              canvas.drawText(('1' + rank).toString(), left + cf * 0.05f, top + cf * 0.2f, labelPaint)
+                          }
+                          if (row == 7) {
+                              labelPaint.textAlign = Paint.Align.RIGHT
+                              canvas.drawText(('a' + file).toString(), left + cf * 0.95f, top + cf * 0.95f, labelPaint)
+                          }
+
+                          val c = position.b[sq]
+                          if (c != ' ') {
+                              val glyph = glyphFor(c.uppercaseChar())
+                              val isWhite = c in 'A'..'Z'
+                              val x = left + cf / 2f
+                              val y = top + dy
+                              outlinePaint.color = if (isWhite) Color.rgb(0x2B, 0x2B, 0x2B) else Color.rgb(0xF2, 0xF2, 0xF2)
+                              outlinePaint.strokeWidth = if (isWhite) cf * 0.05f else cf * 0.022f
+                              canvas.drawText(glyph, x, y, outlinePaint)
+                              piecePaint.color = if (isWhite) Color.WHITE else Color.rgb(0x15, 0x15, 0x15)
+                              canvas.drawText(glyph, x, y, piecePaint)
+                          }
+                      }
+                  }
+              }
+
+              private fun glyphFor(up: Char): String = when (up) {
+                  'K' -> "♚"
+                  'Q' -> "♛"
+                  'R' -> "♜"
+                  'B' -> "♝"
+                  'N' -> "♞"
+                  else -> "♟︎" // VS15: ask for the text glyph, not the emoji pawn
+              }
+          }
+          EOF_N3
+          cat > scripts/organize.sh <<'EOF_8'
+          #!/usr/bin/env bash
+          # Finds engine files anywhere in the repo (including inside zips) and sorts them into place.
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+
+          mkdir -p incoming engines/maia engines/wasm engines/stockfish engines/lc0 openings
+
+          scan() {
+            find . \( -path ./.git -o -path ./.github -o -path ./build -o -path ./dist -o -path ./engines \
+                      -o -path ./engines-build -o -path ./.gradle -o -path ./scripts -o -path ./src \) -prune -o -type f -print
+          }
+
+          # 1) unpack archives found anywhere
+          mapfile -t archives < <(scan | grep -iE '\.(zip|tar|tgz|tar\.gz)$' || true)
+          for a in "${archives[@]}"; do
+            d="incoming/_unpacked/$(basename "$a")"; mkdir -p "$d"
+            case "${a,,}" in
+              *.zip) unzip -oq "$a" -d "$d" ;;
+              *)     tar -xf "$a" -C "$d" ;;
+            esac
+          done
+
+          # 2) sort files into place
+          while IFS= read -r f; do
+            b="$(basename "$f")"; lb="${b,,}"
+            case "$lb" in *.zip|*.tar|*.tgz|*.tar.gz) continue ;; esac
+            dest=""
+            case "$lb" in
+              *.pb.gz|*_pb.gz|*-pb.gz|*.pb)
+                dest=engines/maia
+                b="$(printf '%s' "$b" | sed -E 's/[_-]pb\.gz$/.pb.gz/I')" ;;   # browsers rename .pb.gz to _pb.gz
+              stockfish*.js|stockfish*.wasm) dest=engines/wasm ;;
+              openings*.txt)                 dest=openings ;;
+            esac
+            if [ -n "$dest" ] && ! [ "$f" -ef "$dest/$b" ]; then
+              cp -f "$f" "$dest/$b"; echo "  $f -> $dest/$b"
+            fi
+          done < <(scan)
+
+          if [ -z "$(find engines/maia -type f -print -quit)" ]; then
+            echo "::error::No Maia weights found. Add maia-1100.pb.gz (or maia-1100_pb.gz, or a zip with it) anywhere in the repo, e.g. incoming/"
+            echo "Files in repo:"; scan | head -50
+            exit 1
+          fi
+          echo "Organized:"; ls -la engines/maia engines/wasm openings
+          EOF_8
+          cat > scripts/build-android-engines.sh <<'EOF_9'
+          #!/usr/bin/env bash
+          # Cross-compiles Stockfish for Android arm64 with the NDK.
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+          : "${ANDROID_NDK_HOME:?ANDROID_NDK_HOME not set}"
+          TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+          export PATH="$TC/bin:$PATH"
+
+          mkdir -p native-build/lib
+          cd native-build
+          rm -rf sf-src
+          git clone --depth 1 --branch "${SF_REF:-master}" https://github.com/official-stockfish/Stockfish.git sf-src
+          make -C sf-src/src -j"$(nproc)" build ARCH=armv8 COMP=ndk STRIP=true
+          cp sf-src/src/stockfish lib/libstockfish.so
+          cp "$TC/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" lib/
+          file lib/libstockfish.so
+          ls -la lib
+          EOF_9
+          cat > scripts/build-lc0-android.sh <<'EOF_10'
+          #!/usr/bin/env bash
+          # Best effort: cross-compile Lc0 (runs Maia) for Android arm64. Tries a few option sets.
+          set -uo pipefail
+          cd "$(dirname "$0")/.."
+          : "${ANDROID_NDK_HOME:?ANDROID_NDK_HOME not set}"
+          TC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build libeigen3-dev pkg-config
+
+          mkdir -p native-build/lib
+          cd native-build
+          [ -d lc0-src ] || git clone --depth 1 --branch "${LC0_REF:-release/0.32}" --recurse-submodules https://github.com/LeelaChessZero/lc0.git lc0-src
+
+          cat > android-aarch64.ini <<INI
+          [binaries]
+          c = '$TC/aarch64-linux-android26-clang'
+          cpp = '$TC/aarch64-linux-android26-clang++'
+          ar = '$TC/llvm-ar'
+          strip = '$TC/llvm-strip'
+          pkg-config = 'pkg-config'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          INI
+
+          try_build() {
+            echo "=== meson options: $* ==="
+            rm -rf build-android
+            meson setup build-android lc0-src --cross-file android-aarch64.ini --buildtype=release "$@" \
+              && ninja -C build-android lc0
+          }
+
+          if try_build -Dgtest=false -Dblas=true -Deigen=true -Dopenblas=false \
+            || try_build -Dgtest=false -Dblas=true -Deigen=true \
+            || try_build -Dgtest=false -Deigen=true \
+            || try_build -Dgtest=false; then
+            cp build-android/lc0 lib/liblc0.so
+            file lib/liblc0.so
+            echo "Lc0 for Android built."
+          else
+            echo "Lc0 for Android did NOT build; the APK will use limited-strength Stockfish as the opponent."
+            exit 1
+          fi
+          EOF_10
+          chmod +x scripts/*.sh
+
+      - name: Find and organize engine files
+        run: bash scripts/organize.sh
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: Restore native engine cache
+        uses: actions/cache@v4
+        with:
+          path: native-build/lib
+          key: android-engines-${{ env.SF_REF }}-${{ env.LC0_REF }}-${{ env.NATIVE_CACHE_VERSION }}
+
+      - name: Build Stockfish for Android
+        if: ${{ hashFiles('native-build/lib/libstockfish.so') == '' }}
+        run: bash scripts/build-android-engines.sh
+
+      - name: Build Lc0 (Maia) for Android - best effort
+        if: ${{ hashFiles('native-build/lib/liblc0.so') == '' }}
+        continue-on-error: true
+        run: bash scripts/build-lc0-android.sh
+
+      - name: Stage engines and Maia weights into the app
+        run: |
+          set -euo pipefail
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/assets
+          cp native-build/lib/*.so app/src/main/jniLibs/arm64-v8a/
+          W="$(find engines/maia -type f | head -1)"
+          # Shipped as maia.bin (not .pb.gz) so nothing in the asset pipeline treats it as a gzip file.
+          cp "$W" app/src/main/assets/maia.bin
+          # Second copy as a native lib: it is extracted to disk at install and used as a fallback.
+          cp "$W" app/src/main/jniLibs/arm64-v8a/libmaia.so
+          ls -la app/src/main/jniLibs/arm64-v8a app/src/main/assets
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build APK
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: opening-lab-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/debug/app-debug.apk
