@@ -31,6 +31,475 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Create project files
+        run: |
+          set -euo pipefail
+          mkdir -p scripts openings src/main/kotlin/openinglab incoming
+          cat > settings.gradle.kts <<'EOF_0'
+          rootProject.name = "opening-lab"
+          EOF_0
+          cat > build.gradle.kts <<'EOF_1'
+          plugins {
+              kotlin("jvm") version "2.0.21"
+              application
+          }
+
+          repositories { mavenCentral() }
+
+          dependencies {
+              implementation("com.github.bhlangonijr:chesslib:1.3.4")
+          }
+
+          kotlin { jvmToolchain(17) }
+
+          application {
+              mainClass.set("openinglab.MainKt")
+              applicationName = "opening-lab"
+              applicationDefaultJvmArgs = listOf("-Xss4m", "-XX:+UseParallelGC")
+          }
+          EOF_1
+          cat > scripts/organize.sh <<'EOF_2'
+          #!/usr/bin/env bash
+          # Sorts everything dropped into incoming/ (including zips) into the folders the app expects.
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+          shopt -s nullglob globstar nocaseglob
+
+          mkdir -p incoming engines/maia engines/wasm engines/stockfish engines/lc0 openings
+
+          # 1) unpack archives
+          for z in incoming/**/*.zip; do
+            d="incoming/_unpacked/$(basename "$z" .zip)"; mkdir -p "$d"; unzip -oq "$z" -d "$d"
+          done
+          for t in incoming/**/*.tar.gz incoming/**/*.tgz incoming/**/*.tar; do
+            d="incoming/_unpacked/$(basename "$t")"; mkdir -p "$d"; tar -xf "$t" -C "$d"
+          done
+
+          # 2) sort files into place
+          while IFS= read -r f; do
+            b="$(basename "$f")"
+            case "$b" in *_pb.gz) b="${b%_pb.gz}.pb.gz" ;; esac   # browsers rename .pb.gz to _pb.gz
+            case "$b" in
+              *.pb.gz|*.pb)               dest=engines/maia ;;
+              stockfish*.js|stockfish*.wasm) dest=engines/wasm ;;
+              openings*.txt)              dest=openings ;;
+              *)                          dest="" ;;
+            esac
+            if [ -n "$dest" ]; then cp -f "$f" "$dest/$b"; echo "  $f -> $dest/$b"; fi
+          done < <(find incoming -type f ! -iname '*.zip' ! -iname '*.tar' ! -iname '*.tar.gz' ! -iname '*.tgz')
+
+          if ! ls engines/maia/*.pb* >/dev/null 2>&1; then
+            echo "::error::No Maia weights found. Put maia-1100.pb.gz (or a zip containing it) in incoming/"; exit 1
+          fi
+          echo "Organized:"; ls -R engines openings | head -40
+          EOF_2
+          cat > scripts/build-engines.sh <<'EOF_3'
+          #!/usr/bin/env bash
+          # Builds native Stockfish and Lc0 (needed to run Maia) from source.
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+          : "${SF_REF:=master}"
+          : "${LC0_REF:=release/0.32}"
+
+          sudo apt-get update
+          sudo apt-get install -y build-essential meson ninja-build pkg-config libopenblas-dev zlib1g-dev
+
+          mkdir -p engines-build/stockfish engines-build/lc0
+          cd engines-build
+
+          git clone --depth 1 --branch "$SF_REF" https://github.com/official-stockfish/Stockfish.git sf-src
+          make -C sf-src/src -j"$(nproc)" build ARCH=x86-64-avx2
+          cp sf-src/src/stockfish stockfish/stockfish
+
+          git clone --depth 1 --branch "$LC0_REF" --recurse-submodules https://github.com/LeelaChessZero/lc0.git lc0-src
+          (
+            cd lc0-src
+            rm -rf build
+            ./build.sh -Dgtest=false -Dnative_arch=x86-64-v3 || { rm -rf build; ./build.sh -Dgtest=false; }
+          )
+          cp lc0-src/build/release/lc0 lc0/lc0
+          rm -rf sf-src lc0-src
+          EOF_3
+          cat > src/main/kotlin/openinglab/UciEngine.kt <<'EOF_4'
+          package openinglab
+
+          import java.io.BufferedReader
+          import java.io.BufferedWriter
+          import java.io.File
+          import java.io.InputStreamReader
+          import java.io.OutputStreamWriter
+
+          class Candidate(val move: String, val cp: Int)
+          class SearchResult(val best: String, val candidates: List<Candidate>)
+
+          /** One long-lived UCI engine process. Never restarted between games (that is the main speed win). */
+          class UciEngine(private val command: List<String>, private val name: String) : AutoCloseable {
+              private val proc: Process
+              private val out: BufferedWriter
+              private val inp: BufferedReader
+              private var multiPv = 1
+
+              init {
+                  val pb = ProcessBuilder(command)
+                  pb.environment()["OPENBLAS_NUM_THREADS"] = "1" // one core per engine, no oversubscription
+                  pb.redirectError(ProcessBuilder.Redirect.DISCARD)
+                  pb.directory(File(command[0]).absoluteFile.parentFile)
+                  proc = pb.start()
+                  out = BufferedWriter(OutputStreamWriter(proc.outputStream), 1 shl 14)
+                  inp = BufferedReader(InputStreamReader(proc.inputStream), 1 shl 16)
+              }
+
+              fun send(vararg lines: String) {
+                  for (l in lines) {
+                      out.write(l)
+                      out.write("\n")
+                  }
+                  out.flush()
+              }
+
+              private fun readLine(): String =
+                  inp.readLine() ?: throw IllegalStateException("$name exited unexpectedly: ${command.joinToString(" ")}")
+
+              private fun waitFor(prefix: String) {
+                  while (!readLine().startsWith(prefix)) { /* skip */ }
+              }
+
+              fun start(options: Map<String, String> = emptyMap()) {
+                  send("uci")
+                  waitFor("uciok")
+                  for ((k, v) in options) send("setoption name $k value $v")
+                  ready()
+              }
+
+              fun ready() {
+                  send("isready")
+                  waitFor("readyok")
+              }
+
+              fun newGame() = send("ucinewgame")
+
+              fun setMultiPv(n: Int) {
+                  if (n != multiPv) {
+                      send("setoption name MultiPV value $n")
+                      multiPv = n
+                  }
+              }
+
+              /** position + go in a single write/flush. */
+              fun search(positionCmd: String, goCmd: String): SearchResult {
+                  send(positionCmd, goCmd)
+                  val moves = arrayOfNulls<String>(8)
+                  val scores = IntArray(8)
+                  while (true) {
+                      val line = readLine()
+                      if (line.startsWith("bestmove")) {
+                          val best = line.split(' ').getOrElse(1) { "(none)" }
+                          val cands = ArrayList<Candidate>(4)
+                          for (i in 0 until 8) {
+                              val m = moves[i]
+                              if (m != null) cands.add(Candidate(m, scores[i]))
+                          }
+                          return SearchResult(best, cands)
+                      }
+                      if (line.startsWith("info") && line.contains(" pv ")) {
+                          val t = line.split(' ')
+                          var mpv = 1
+                          var score: Int? = null
+                          var move: String? = null
+                          var i = 1
+                          while (i < t.size) {
+                              when (t[i]) {
+                                  "multipv" -> { mpv = t[i + 1].toInt(); i += 2 }
+                                  "score" -> {
+                                      val v = t[i + 2].toInt()
+                                      score = if (t[i + 1] == "cp") v else if (v > 0) 10000 - v else -10000 - v
+                                      i += 3
+                                  }
+                                  "pv" -> { move = t.getOrNull(i + 1); i = t.size }
+                                  else -> i++
+                              }
+                          }
+                          if (score != null && move != null && mpv in 1..8) {
+                              moves[mpv - 1] = move
+                              scores[mpv - 1] = score
+                          }
+                      }
+                  }
+              }
+
+              override fun close() {
+                  try { send("quit") } catch (_: Exception) { }
+                  proc.destroy()
+              }
+          }
+          EOF_4
+          cat > src/main/kotlin/openinglab/Main.kt <<'EOF_5'
+          package openinglab
+
+          import com.github.bhlangonijr.chesslib.Board
+          import com.github.bhlangonijr.chesslib.Side
+          import com.github.bhlangonijr.chesslib.move.Move
+          import java.io.File
+          import java.util.Random
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.atomic.AtomicInteger
+          import java.util.concurrent.atomic.AtomicLong
+          import kotlin.math.exp
+          import kotlin.system.exitProcess
+
+          class Config(args: Array<String>) {
+              private val values = HashMap<String, String>()
+
+              init {
+                  var i = 0
+                  while (i < args.size) {
+                      if (args[i].startsWith("--") && i + 1 < args.size) {
+                          values[args[i].substring(2)] = args[i + 1]
+                          i += 2
+                      } else {
+                          i++
+                      }
+                  }
+              }
+
+              fun str(key: String, def: String): String = values[key] ?: def
+              fun int(key: String, def: Int): Int = values[key]?.toInt() ?: def
+              fun dbl(key: String, def: Double): Double = values[key]?.toDouble() ?: def
+          }
+
+          class Opening(val name: String, val sfWhite: Boolean, val moves: List<String>)
+
+          enum class Outcome { SF_WIN, DRAW, MAIA_WIN }
+
+          class Stat {
+              val sfWin = AtomicInteger()
+              val draw = AtomicInteger()
+              val maiaWin = AtomicInteger()
+              val plies = AtomicLong()
+              fun games() = sfWin.get() + draw.get() + maiaWin.get()
+              fun score(): Double = if (games() == 0) 0.0 else (sfWin.get() + 0.5 * draw.get()) / games()
+          }
+
+          class Runner(
+              private val cfg: Config,
+              private val sfBin: String,
+              private val lc0Bin: String,
+              private val weights: String,
+              val openings: List<Opening>,
+          ) {
+              val stats = openings.map { Stat() }
+              val done = AtomicInteger()
+              @Volatile var failure: String? = null
+
+              private val next = AtomicInteger()
+              private val total = cfg.int("games", 10000)
+              private val sfNodes = cfg.int("sf-nodes", 2000)
+              private val exploreMoves = cfg.int("explore-moves", 6)
+              private val multiPv = cfg.int("multipv", 3)
+              private val temp = cfg.dbl("temp", 40.0)
+              private val maxLoss = cfg.int("max-loss", 60)
+              private val maxPlies = cfg.int("max-plies", 200)
+              private val adjCp = cfg.int("adjudicate-cp", 600)
+              private val adjMoves = cfg.int("adjudicate-moves", 3)
+              private val cachePlies = cfg.int("cache-plies", 30)
+              private val cacheMax = 2_000_000
+              private val seconds = cfg.int("seconds", 0)
+              private val deadline = if (seconds > 0) System.nanoTime() + seconds * 1_000_000_000L else Long.MAX_VALUE
+
+              // Maia at 1 node is deterministic, so the same move list always gets the same reply.
+              private val maiaCache = ConcurrentHashMap<String, String>()
+
+              fun worker() {
+                  val rng = Random()
+                  try {
+                      UciEngine(listOf(sfBin), "stockfish").use { sf ->
+                          UciEngine(listOf(lc0Bin, "--weights=$weights", "--threads=1"), "lc0").use { maia ->
+                              sf.start(mapOf("Threads" to "1", "Hash" to "16"))
+                              maia.start()
+                              while (System.nanoTime() < deadline) {
+                                  val idx = next.getAndIncrement()
+                                  if (idx >= total) break
+                                  val slot = idx % openings.size
+                                  val (outcome, plies) = playGame(sf, maia, openings[slot], rng)
+                                  val st = stats[slot]
+                                  when (outcome) {
+                                      Outcome.SF_WIN -> st.sfWin.incrementAndGet()
+                                      Outcome.DRAW -> st.draw.incrementAndGet()
+                                      Outcome.MAIA_WIN -> st.maiaWin.incrementAndGet()
+                                  }
+                                  st.plies.addAndGet(plies.toLong())
+                                  done.incrementAndGet()
+                              }
+                          }
+                      }
+                  } catch (e: Exception) {
+                      failure = e.toString()
+                      System.err.println("Worker stopped: $e")
+                  }
+              }
+
+              private fun playGame(sf: UciEngine, maia: UciEngine, op: Opening, rng: Random): Pair<Outcome, Int> {
+                  val board = Board()
+                  val sb = StringBuilder(512)
+                  var plies = 0
+
+                  fun apply(m: String) {
+                      board.doMove(Move(m, board.sideToMove), false)
+                      if (sb.isNotEmpty()) sb.append(' ')
+                      sb.append(m)
+                      plies++
+                  }
+
+                  fun position(): String = if (sb.isEmpty()) "position startpos" else "position startpos moves $sb"
+
+                  for (m in op.moves) apply(m)
+                  sf.newGame()
+                  maia.newGame()
+
+                  var winStreak = 0
+                  var loseStreak = 0
+                  var sfMoves = 0
+
+                  while (plies < maxPlies) {
+                      val sfTurn = (board.sideToMove == Side.WHITE) == op.sfWhite
+                      val mv: String
+
+                      if (sfTurn) {
+                          val explore = sfMoves < exploreMoves
+                          sf.setMultiPv(if (explore) multiPv else 1)
+                          val r = sf.search(position(), "go nodes $sfNodes")
+                          if (r.best == "(none)" || r.best == "0000") return Pair(Outcome.DRAW, plies)
+
+                          // adjudicate early: this is the biggest saver of time per game
+                          val eval = r.candidates.firstOrNull()?.cp
+                          if (eval != null) {
+                              if (eval >= adjCp) { winStreak++; loseStreak = 0 }
+                              else if (eval <= -adjCp) { loseStreak++; winStreak = 0 }
+                              else { winStreak = 0; loseStreak = 0 }
+                              if (winStreak >= adjMoves) return Pair(Outcome.SF_WIN, plies)
+                              if (loseStreak >= adjMoves) return Pair(Outcome.MAIA_WIN, plies)
+                          }
+                          mv = if (explore && r.candidates.size > 1) pick(r.candidates, rng) else r.best
+                          sfMoves++
+                      } else {
+                          val key = if (plies <= cachePlies) sb.toString() else null
+                          val cached = if (key != null) maiaCache[key] else null
+                          if (cached != null) {
+                              mv = cached
+                          } else {
+                              mv = maia.search(position(), "go nodes 1").best
+                              if (key != null && maiaCache.size < cacheMax) maiaCache[key] = mv
+                          }
+                      }
+
+                      apply(mv)
+                      if (board.isMated()) return Pair(if (sfTurn) Outcome.SF_WIN else Outcome.MAIA_WIN, plies)
+                      if (board.isDraw()) return Pair(Outcome.DRAW, plies)
+                  }
+                  return Pair(Outcome.DRAW, plies)
+              }
+
+              /** Softmax over near-best candidates: varied but never a blunder. */
+              private fun pick(c: List<Candidate>, rng: Random): String {
+                  val best = c.maxOf { it.cp }
+                  val pool = c.filter { it.cp >= best - maxLoss }
+                  val w = pool.map { exp((it.cp - best) / temp) }
+                  var r = rng.nextDouble() * w.sum()
+                  for (i in pool.indices) {
+                      r -= w[i]
+                      if (r <= 0.0) return pool[i].move
+                  }
+                  return pool[0].move
+              }
+          }
+
+          fun findBinary(dir: File, base: String): String {
+              val f = listOf(File(dir, base), File(dir, "$base.exe")).firstOrNull { it.isFile }
+                  ?: throw IllegalStateException("Missing '$base' in ${dir.absolutePath}")
+              f.setExecutable(true)
+              return f.absolutePath
+          }
+
+          fun findWeights(dir: File): String =
+              dir.listFiles()?.firstOrNull { it.name.endsWith(".pb.gz") || it.name.endsWith(".pb") }?.absolutePath
+                  ?: throw IllegalStateException("No Maia weights (*.pb.gz) in ${dir.absolutePath}")
+
+          fun loadOpenings(file: File): List<Opening> {
+              require(file.isFile) { "Openings file not found: ${file.path}" }
+              return file.readLines()
+                  .map { it.trim() }
+                  .filter { it.isNotEmpty() && !it.startsWith("#") }
+                  .map { line ->
+                      val p = line.split("|").map { it.trim() }
+                      require(p.size == 3) { "Bad line (need: name | white/black | moves): $line" }
+                      Opening(p[0], p[1].lowercase() == "white", p[2].split(Regex("\\s+")).filter { it.isNotEmpty() })
+                  }
+          }
+
+          fun main(args: Array<String>) {
+              val cfg = Config(args)
+              val engines = File(cfg.str("engines", "engines"))
+              val sfBin = findBinary(File(engines, "stockfish"), "stockfish")
+              val lc0Bin = findBinary(File(engines, "lc0"), "lc0")
+              val weights = cfg.str("weights", "").ifEmpty { findWeights(File(engines, "maia")) }
+              val openings = loadOpenings(File(cfg.str("openings", "openings/openings.txt")))
+              val workers = cfg.int("workers", Runtime.getRuntime().availableProcessors())
+
+              println("Workers: $workers | openings: ${openings.size} | maia: ${File(weights).name}")
+              val runner = Runner(cfg, sfBin, lc0Bin, weights, openings)
+              val t0 = System.nanoTime()
+              val threads = (1..workers).map { id -> Thread({ runner.worker() }, "worker-$id").also { it.start() } }
+
+              var lastPrint = 0L
+              while (threads.any { it.isAlive }) {
+                  Thread.sleep(500)
+                  val now = System.nanoTime()
+                  if (now - lastPrint >= 5_000_000_000L) {
+                      lastPrint = now
+                      val d = runner.done.get()
+                      println("%d games  %.1f games/s".format(d, d / ((now - t0) / 1e9)))
+                  }
+              }
+
+              val elapsed = (System.nanoTime() - t0) / 1e9
+              val d = runner.done.get()
+              println("\nFinished %d games in %.1fs (%.1f games/s)\n".format(d, elapsed, d / elapsed))
+              if (d == 0) {
+                  System.err.println("No games completed. ${runner.failure ?: ""}")
+                  exitProcess(1)
+              }
+
+              val rows = openings.indices.sortedByDescending { runner.stats[it].score() }
+              println("%-28s %-5s %7s %6s %6s %6s %7s %6s".format("Opening", "SF", "games", "SFwin", "draw", "Mwin", "score", "plies"))
+              val csv = StringBuilder("opening,stockfish_color,games,sf_wins,draws,maia_wins,sf_score,avg_plies\n")
+              for (i in rows) {
+                  val o = openings[i]
+                  val s = runner.stats[i]
+                  val g = s.games()
+                  val avg = if (g == 0) 0.0 else s.plies.get().toDouble() / g
+                  val col = if (o.sfWhite) "white" else "black"
+                  println("%-28s %-5s %7d %6d %6d %6d %6.1f%% %6.0f".format(o.name.take(28), col, g, s.sfWin.get(), s.draw.get(), s.maiaWin.get(), s.score() * 100, avg))
+                  csv.append("\"${o.name}\",$col,$g,${s.sfWin.get()},${s.draw.get()},${s.maiaWin.get()},${"%.4f".format(s.score())},${"%.1f".format(avg)}\n")
+              }
+              File(cfg.str("out", "results.csv")).writeText(csv.toString())
+              exitProcess(0)
+          }
+          EOF_5
+          if [ ! -f openings/openings.txt ]; then
+          cat > openings/openings.txt <<'EOF_6'
+          # name | color Stockfish plays | UCI moves
+          # Stockfish plays the repertoire side, Maia 1100 plays the other side.
+          # Lines that end on YOUR move leave Maia free to choose. Lines that include
+          # Maia's reply force that branch (accepted / declined / other versions).
+          Queen's Gambit (base)    | white | d2d4 d7d5 c2c4
+          QGA - accepted           | white | d2d4 d7d5 c2c4 d5c4
+          QGD - declined           | white | d2d4 d7d5 c2c4 e7e6
+          Slav - declined          | white | d2d4 d7d5 c2c4 c7c6
+          Albin - counter gambit   | white | d2d4 d7d5 c2c4 e7e5
+          EOF_6
+          fi
+          chmod +x scripts/*.sh
+
       - name: Organize folders and unzip archives
         run: bash scripts/organize.sh
 
